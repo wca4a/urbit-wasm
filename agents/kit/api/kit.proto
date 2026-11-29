@@ -3,7 +3,11 @@ syntax = "proto3";
 
 package kit;
 
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
 import "shared.proto";
@@ -58,6 +62,11 @@ service Kit {
   // message, as the handler returns them (so a code starting `ship.` arrives as `app.ship.`, and
   // one breaking the rules on a code makes the refusal an ordinary failure).
   rpc Refuse(Name) returns (Name);
+  // Every supported well-known type, a double, a float and maps with integer and bool keys, in
+  // and straight back out, for the client's tests.
+  rpc WellKnown(Everything) returns (Everything) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 message Name {
@@ -98,4 +107,54 @@ message Haul {
   uint64 checkpoint_seq = 4;
   bytes checkpoint_bytes = 5;
   uint64 checkpoints_decoded = 6;
+}
+
+// Each supported well-known type once and as a list, both kinds of null and a list of nulls, a
+// double, a float, and
+// maps keyed by integers and by bools: what WellKnown hands straight back.
+message Everything {
+  google.protobuf.Empty empty = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  google.protobuf.Duration duration = 3;
+  google.protobuf.FieldMask field_mask = 4;
+  google.protobuf.Any any = 5;
+  google.protobuf.Struct struct = 6;
+  google.protobuf.Value value = 7;
+  google.protobuf.ListValue list_value = 8;
+  google.protobuf.DoubleValue double_value = 9;
+  google.protobuf.FloatValue float_value = 10;
+  google.protobuf.Int64Value int64_value = 11;
+  google.protobuf.UInt64Value uint64_value = 12;
+  google.protobuf.Int32Value int32_value = 13;
+  google.protobuf.UInt32Value uint32_value = 14;
+  google.protobuf.BoolValue bool_value = 15;
+  google.protobuf.StringValue string_value = 16;
+  google.protobuf.BytesValue bytes_value = 17;
+  repeated google.protobuf.Empty emptys = 18;
+  repeated google.protobuf.Timestamp timestamps = 19;
+  repeated google.protobuf.Duration durations = 20;
+  repeated google.protobuf.FieldMask field_masks = 21;
+  repeated google.protobuf.Any anys = 22;
+  repeated google.protobuf.Struct structs = 23;
+  repeated google.protobuf.Value values = 24;
+  repeated google.protobuf.ListValue list_values = 25;
+  repeated google.protobuf.DoubleValue double_values = 26;
+  repeated google.protobuf.FloatValue float_values = 27;
+  repeated google.protobuf.Int64Value int64_values = 28;
+  repeated google.protobuf.UInt64Value uint64_values = 29;
+  repeated google.protobuf.Int32Value int32_values = 30;
+  repeated google.protobuf.UInt32Value uint32_values = 31;
+  repeated google.protobuf.BoolValue bool_values = 32;
+  repeated google.protobuf.StringValue string_values = 33;
+  repeated google.protobuf.BytesValue bytes_values = 34;
+  google.protobuf.NullValue null_value = 35;
+  optional google.protobuf.NullValue maybe_null = 36;
+  double real = 37;
+  float single = 38;
+  repeated double reals = 39;
+  map<int32, string> by_int32 = 40;
+  map<int64, string> by_int64 = 41;
+  map<bool, string> by_bool = 42;
+  map<string, google.protobuf.ListValue> lists_by_name = 43;
+  repeated google.protobuf.NullValue nulls = 44;
 }

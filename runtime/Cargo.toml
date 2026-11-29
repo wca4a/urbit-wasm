@@ -15,7 +15,7 @@ ring = "0.17"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 sha2 = "0.10"
 stacker = "0.1"
-ship-proto = { path = "../proto" }
+ship-proto = { path = "../proto", features = ["describe"] }
 urbit-id = { path = "../urbit-id" }
 wasm-encoder = "0.226"
 wasmparser = "0.226"
@@ -33,5 +33,7 @@ prost-types = "0.14"
 
 [dev-dependencies]
 wat = "1"
+# The TypeScript client's generator, for the tests that run the client under Node.
+ship-client-gen = { path = "../client-gen" }
 # To sign layer 2 transactions in the tests of the copy of Azimuth.
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }

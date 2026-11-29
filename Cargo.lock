@@ -1482,6 +1482,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "ship-client-gen",
  "ship-proto",
  "stacker",
  "tokio",
@@ -1676,11 +1677,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ship-client-gen"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "pbjson-types",
+ "prost",
+ "prost-types",
+ "serde_json",
+ "ship-proto",
+]
+
+[[package]]
 name = "ship-proto"
 version = "0.1.0"
 dependencies = [
  "prost",
  "prost-build",
+ "prost-types",
+ "wasmparser 0.226.0",
 ]
 
 [[package]]

@@ -144,6 +144,10 @@ other's addresses through lookup points, and there is no update mechanism yet.
   declaration checks the names of the wired interfaces. The owner's devices can call such an agent's methods with JSON, and fetch its
   description. Nothing about how events run, what ships send each other, or
   what a ship's file holds changes for it.
+- The same description makes a TypeScript client for the owner's phone apps
+  and scripts: types for the application messages reachable from served
+  interfaces and a function for every command and question, with sign-in, and
+  a reply, the agent's own refusal, or any other failure told apart.
 
 ## Layout
 
@@ -154,6 +158,8 @@ other's addresses through lookup points, and there is no update mechanism yet.
 | `proto/` | Message definitions (`ship.proto`) |
 | `sdk/` | What an agent links against |
 | `sdk-build/` | The code generator for agents that describe their interfaces, used from their build scripts |
+| `client-gen/` | The generator of TypeScript clients from an agent's description (`ship-client-gen`) |
+| `clients/ts/` | The TypeScript client's runtime half (`ship.ts`), the clients generated for the guestbook and the kit, an example script, and the tests' scripts and type checks |
 | `agents/` | Toy agents used by the tests and the walk-through: two untyped, and two typed |
 
 ## Run
@@ -245,6 +251,27 @@ between runs), `--file <file>` (share this file instead of a made-up one),
 `--sleep-after <seconds>` (given to the three programs), and `--kernel`,
 `--counter` and `--tally` for the modules. The guestbook's module is read from
 beside the tally module, as `guestbook.wasm`.
+
+### The TypeScript client against the walk-through
+
+With the walk-through's ships left running (it prints each ship's address and
+access code at its end), the example script signs in to one with its access
+code and calls its guestbook through the client generated for it (see A client
+for phones and scripts). These commands run directly on Node 22.18 or later in
+the 22.x line, or on Node 23.6 or later. Node 22.6 to 22.17 and 23.0 to 23.5
+require `--experimental-strip-types`. Run the third command in another
+terminal, with the access code `~sampel-palnet` was given:
+
+```sh
+cargo build -p kernel -p counter -p tally -p guestbook -p kit --release --target wasm32-unknown-unknown --target-dir target/wasm
+cargo run -p runtime --release --bin serve -- --two-ships /tmp/two-ships --ports 4600
+node clients/ts/examples/guestbook.ts http://127.0.0.1:4603 sampel-palnet <access code>
+```
+
+With `--ports 4600`, `~sampel-palnet` serves HTTP on port 4603. The script
+signs the book, reads the signature back, has a signature with no name refused
+(`no-name`, caught by its code), and attempts to sign its device out in a
+finally block, including when a guestbook call fails.
 
 ### Other ways to run it
 
@@ -393,19 +420,31 @@ source rather than something the tests prove.
 | `runtime/src/ask_tests.rs` | Tests of questions between ships, of receipts that bring a reply, and of refusals (a command turned down on purpose, on one ship and across two, with agents written by hand), with real runtimes, inside the crate so that a network can vanish and the parts that decide can be read |
 | `kernel/src/lib.rs` | The default kernel: agent registry and routing policy |
 | `proto/ship.proto` | Every message: runtime and kernel, runtime and agent, client and ship, ship and ship |
-| `proto/src/lib.rs` | The generated messages, and `interface_of_service`, the one rule turning a service's name into an interface's |
+| `proto/src/lib.rs` | The generated messages; `interface_of_service`, the one rule turning a service's name into an interface's; and `is_agent_name`, the one rule for an agent's name, used by the runtime and the client generator |
 | `sdk/src/lib.rs` | Guest-side bindings, and the `agent!` and `typed_agent!` macros |
 | `sdk/src/api.rs` | What generated code stands on: the envelope, `CallError`, typed batches of a log, reading and writing bodies (JSON among them), and the dispatch behind `typed_agent!` |
 | `sdk/src/api/tests.rs` | Tests of the SDK's parts that call no host function (receipts, replies, the compile-time check), run on the machine doing the build |
 | `sdk-build/src/lib.rs` | The code generator: checks a description's files, writes the typed Rust and the description (`ship-sdk-build`) |
 | `sdk-build/src/tests.rs` | Tests of the generator, over proto files written in the tests, and of agents it generated for, built for wasm32 outside the workspace |
+| `proto/src/describe.rs` | The rules a description must follow, read from a module's `ship.api.v1` section: shared by the runtime's install check and the client generator (the `describe` feature) |
+| `client-gen/src/lib.rs` | The client generator: checks a description and writes an agent's TypeScript (`ship-client-gen`) |
+| `client-gen/src/main.rs` | Its command line |
+| `client-gen/src/tests.rs` | Tests of the client generator over descriptions made in the tests: what it writes, every refusal, and the well-known types against what the SDK writes |
+| `client-gen/tests/examples.rs` | Tests of the client generator over the real modules: the checked-in examples, the same bytes every time, the command line |
+| `client-gen/tests/memory.rs` | What the client generator holds while it works, with a counting allocator |
+| `runtime/tests/describe_memory.rs` | What reading a description holds while it reads, with a counting allocator |
+| `clients/ts/ship.ts` | The TypeScript client's runtime half: sign-in, calls, and the three outcomes |
+| `clients/ts/generated/` | The clients generated for the guestbook and the kit, checked in |
+| `clients/ts/examples/guestbook.ts` | An example script using the guestbook's client |
+| `clients/ts/test/` | The scripts Node runs for `runtime/tests/client_ts.rs`, and the type checks (`types.ts`) |
+| `runtime/tests/client_ts.rs` | Tests of the TypeScript client under Node against a real server, and its type checks with the pinned TypeScript |
 | `agents/counter`, `agents/tally` | Toy agents. `counter` keeps counters, publishes a log, and answers questions with its read handler; `tally` reads and sends to `counter`, follows logs, takes receipts, asks questions of other ships and takes their answers |
 | `agents/guestbook` | A typed agent: its interfaces are in `api/guestbook.proto`, and its handlers, calls, logs and JSON are generated from it (see Describing an agent's interface) |
 | `agents/kit` | A typed agent for the tests, made of the awkward cases the generated code must compile for |
 
-The workspace's default members are `runtime`, `urbit-id`, `proto`, `sdk` and
-`sdk-build`, so a plain `cargo build` or `cargo test` covers those five (the
-SDK's tests are of its parts that call no host function). The kernel and
+The workspace's default members are `runtime`, `urbit-id`, `proto`, `sdk`,
+`sdk-build` and `client-gen`, so a plain `cargo build` or `cargo test` covers
+those six (the SDK's tests are of its parts that call no host function). The kernel and
 agents only link for `wasm32-unknown-unknown`.
 
 ## Data directory
@@ -761,7 +800,7 @@ module carries it.
   accepts for an interface (lower-case letters, digits, `-`, `.` and `_`, at
   most 128 bytes) and the runtime too (at most 128 bytes, not `.` or `..`).
   The one function that does this, `ship_proto::interface_of_service`, is used
-  by the code generator and by the runtime alike. A service whose name does not
+  by the code generator, the runtime and the client generator alike. A service whose name does not
   turn into such a name is refused, naming the service.
 - A unary method with no option is a command (`KIND_COMMAND`, the `handle`
   export). One with `option idempotency_level = NO_SIDE_EFFECTS;` is a question
@@ -1125,9 +1164,14 @@ In `runtime/src/api.rs`.
   it needs the manifest. What the module holds of a description (its section,
   none, or why it is unusable) is learnt when its verified bytes are compiled,
   so installing a module already compiled reads nothing more, as before
-  descriptions. The walk over the services is one pass over the section, with a
-  sorted insert per service and method; the manifest's names are looked up once
-  each. Each file's package is kept once, shared by its services. The
+  descriptions. The checks on the description are in `ship_proto::describe`
+  (the crate's `describe` feature), which the client generator calls too, so
+  the two cannot disagree (see A client for phones and scripts). The walk keeps
+  nothing of its own: it hands each service to the reader as soon as it passes,
+  and asks the reader's own map whether an earlier service was the same
+  interface, making a service's full name only to say what broke a rule. So the
+  walk over the services is one pass over the section, with a sorted insert per
+  service and method; the manifest's names are looked up once each. Each file's package is kept once, shared by its services. The
   runtime does not check that a description's types resolve, nor anything else
   in it: a client using a description from a ship it does not trust must guard
   itself.
@@ -1252,7 +1296,10 @@ state behind the log changes only with an entry describing the change.
 `agents/kit` serves `api`, `command` and `files` (each answering its own name,
 for the door's paths) and `kit` from `agents/kit/api/kit.proto`: well-known
 types as an argument, a result and a field (`Timestamp`, `Empty`, `BoolValue`,
-`Int64Value`), a method named like a Rust keyword (`Type`), a field with a
+`Int64Value`), a question that hands straight back a message holding every
+supported well-known type once and as a list, both kinds of null, a `double`, a
+`float`, a list of nulls, and maps keyed by integers and by bools (`WellKnown`, for the
+TypeScript client's tests), a method named like a Rust keyword (`Type`), a field with a
 declared JSON name, a command that changes nothing (`Echo`), a command that
 refuses with the code and message it is given (`Refuse`: `name` and
 `nickname`), and calls through interfaces it only calls. Its ten call-only files cover the guestbook, package
@@ -1266,6 +1313,256 @@ an `optional` field, one with a nested message, and a child package
 `kit.parent.book_api`; and `wellknown.proto`. Its file imports `shared.proto` for a message, whose
 service is left out of its description, and has a field whose declared JSON
 name is `::pbjson::alias`.
+
+### A client for phones and scripts
+
+The description that travels inside a typed agent's module also makes the code
+an app calls the agent with, so the interface is written down once and nowhere
+else. `client-gen/` (the package `ship-client-gen`, built for the machine doing
+the build) reads a description and writes one TypeScript file for the agent,
+and `clients/ts/ship.ts` is the hand-written runtime half that file is used
+with. TypeScript, because a React Native phone app, a web page and a Node or Bun
+script are all written in it. Nothing is published to npm.
+
+```sh
+cargo run -p ship-client-gen -- target/wasm/wasm32-unknown-unknown/release/guestbook.wasm --out app/src/ship
+```
+
+The input is a built module, whose `ship.api.v1` section is read, or the
+description's bytes as a ship serves them at `GET /agents/<agent>/api`: a file
+that starts with the WebAssembly magic is taken as a module, and anything else
+as the bytes. It writes `<dir>/<agent>.ts` and `<dir>/ship.ts`, or only the
+agent's file with `--no-runtime`. The agent's name is `--name`, or else the
+input's file name without its extension, held to the runtime's rule for an
+agent's name (`ship_proto::is_agent_name`, the one rule both use); it names the
+file, and it is the agent each function calls unless it is given another. A
+name that would make the agent's file `ship.ts`, the runtime half's, is
+refused before anything is written. Each file is written to a fresh file in
+`<dir>` and renamed into place, so a link already at its name is replaced, not
+followed. The runtime half is held in the generator's binary (`include_str!`):
+a successful invocation generates both outputs from the same binary. Each
+output file is replaced separately, so a failure replacing the second can leave
+the first one updated. `--check` writes
+nothing, and exits 1 when a file on disk differs from what it would write, for
+CI; it reads at most one byte more than it expects. Anything it cannot do,
+reading a file it should compare among it, exits 2, saying why. The same bytes
+in give the same bytes out: no time, no path, nothing of the machine it ran on.
+The examples in the repository are checked this way:
+
+```sh
+cargo run -p ship-client-gen -- target/wasm/wasm32-unknown-unknown/release/guestbook.wasm --out clients/ts/generated --check --no-runtime
+```
+
+What the generated file holds:
+
+- Erasable TypeScript only (no `enum`, `namespace` or parameter properties), so
+  Node and Bun run it as it is; strict, with no imports and no `any`. It takes
+  the runtime half as a parameter, described by an interface it declares itself
+  (`ShipCaller`), which a `Ship` from `ship.ts` has.
+- Two types for the application messages reachable from served interfaces,
+  since the JSON the agent writes and the JSON it reads are not the same shape:
+  `Name`, what the ship writes (a field without presence is always there; one
+  with presence, a message, an `optional` scalar or a `oneof` member, only when
+  it is set), and `NameInput`, what the ship reads (every field may be left
+  out). A message declared inside another is named after it, `Outer_Inner`. A
+  message or enum named as a global type the file uses (`Promise`, `Record`,
+  `Partial`, `AbortSignal`) is written with a trailing `_` (`Promise_`), and its
+  doc comment says so.
+- Each field under the name the agent's JSON code uses, its declared JSON name
+  among them. Plain identifier property names are written directly, and other
+  property names are quoted and escaped (`"::pbjson::alias"`). Each is typed as
+  that code reads and writes it (see JSON, as the generated code reads and
+  writes it): `bool` a `boolean`; 32-bit integers a `number`; `float` and
+  `double` a `number | null` going out, since the agent writes NaN and the
+  infinities as `null`, and a number or `"NaN"`, `"Infinity"` or `"-Infinity"`
+  going in; a 64-bit integer as a decimal `string` going out and a string or a
+  `bigint` going in (the ship writes a 64-bit integer as a decimal string; the
+  TypeScript client takes a decimal string or a bigint and sends a JSON string;
+  it takes no number, which past 2^53 is rounded on its way out); `string` a
+  string; `bytes` a
+  base64 string (`bytesToBase64` and `base64ToBytes` in the runtime half); an
+  enum the union of its names, the first name declared for each number, and
+  going in its number too; `repeated` a read-only array, its element in
+  parentheses unless it is a plain name; a map a `Record<string, V>`, or for
+  bool keys a `Partial<Record<"true" | "false", V>>`; a `oneof`'s members flat
+  beside the other fields, each saying its group. For a map whose key is an
+  integer or a bool, the doc comment says: "The keys are numbers written as
+  decimal strings (or `true` and `false`). Two spellings of one number, such as
+  `1` and `01`, are one key to the ship, and one of the two values is lost."
+  For every map and `Struct` (a field, a method's direct result, a log's entry
+  or state), the doc comment says: "This is an ordinary JavaScript object. When
+  a key comes from outside the program, look it up with `Object.hasOwn`,
+  because a name every object inherits, such as `toString`, otherwise reads as
+  a function." (for a list of `Struct`, "Each is" in place of "This is"). For
+  `Value`, `ListValue` and the file's `JsonValue` it says: "When a JSON value
+  is an object, use `Object.hasOwn` before reading a key supplied from outside
+  the program."
+- The well-known types as the SDK's JSON code (`pbjson-types` 0.9) writes and
+  reads them, each checked through a running agent (the kit's `WellKnown`) and
+  against that code: `Empty` a `Record<string, never>`; `Timestamp` and
+  `Duration` strings; `FieldMask` an object with an optional `paths` list, not
+  a string; `Any` an object with an optional `typeUrl` and `value`, not one with
+  `@type`; `Struct`, `Value` and `ListValue` JSON; `NullValue` `null` (alone,
+  `optional`, and in a list); each wrapper its bare value, typed as the scalar
+  it wraps. For a `Value`, the SDK refuses integer literals outside the
+  JavaScript safe-integer range when its JSON reader parses them as integers.
+  A singular `Value` field
+  does not take `null` going in, since the ship reads it there as the field
+  left out (inside a list, a map or a `Struct`, `null` is a value). For an
+  `optional` or `oneof` `NullValue` the doc comment says the ship reads `null`
+  as the field left out, so it cannot be set through JSON. Supported well-known
+  types are mapped by full name. Any other type in `google.protobuf` is refused.
+- Leading and trailing comments on emitted messages, enums, fields, services and
+  methods become doc comments.
+- For each interface, a function named after it in lowerCamelCase,
+  `guestbook(ship, agent = "guestbook")`, which gives an object with one
+  function for each command and question, named as the method with its first
+  letter made small (`Sign` is `sign`, `Type` is `type`). Each takes `NameInput`
+  and an optional `{ signal }`, and resolves to `Name`; a method whose input is
+  `google.protobuf.Empty` takes only the options, and sends `{}`. A method's or
+  an interface's function named as one JavaScript calls by itself (`then`,
+  `toJSON`, `toString`, `toLocaleString`, `valueOf`) or as one every object
+  inherits (`constructor`, `hasOwnProperty`, `isPrototypeOf`,
+  `propertyIsEnumerable`, `__proto__`, `__defineGetter__`, `__defineSetter__`,
+  `__lookupGetter__`, `__lookupSetter__`) is given a trailing `_` (`then_`),
+  and its doc comment says which of the two is why: an object awaited, written
+  as JSON or made a string never calls a command. A command and a question look
+  alike to the caller; the doc comment says which, and that a command from a
+  device is not exactly-once.
+- For a log, its types only: `<Interface>Entry`, and `<Interface>State`
+  (`never` for a history). There is no function for a log yet.
+- `INTERFACES`, a constant naming each interface's service, its methods with
+  their kinds, and its log, for tools. Every key in it is written as a computed
+  name, so each is a property of its own (a method named `__proto__` among
+  them).
+
+The description may come from a ship one does not trust, so the generator
+trusts nothing in it beyond what it checks. First come the checks the runtime
+makes at install, by the same code: they are in `ship_proto::describe`, which
+`runtime/src/api.rs` calls too. Then: a description of at most 1 MiB
+(`api::MOST_API_BYTES`) and a module of at most 64 MiB; every application file
+proto3. Application type references must be fully qualified with a leading
+dot, as emitted by protoc, and each must be declared once and be what the field
+says it is; a map must be a map; no group and no required field. Message
+nesting is limited to 32 levels. Every name of a message or enum that becomes a
+TypeScript name must be a plain identifier and not a reserved word. No spelling
+the agent reads a field under (its JSON name or its name as written) may belong
+to two fields of a message, two fields of one name among them. A field written
+in JSON as `__proto__` is refused, and so is a field with presence written as a
+name JavaScript calls by itself or every object inherits (the lists above),
+since a reply without it would seem to hold one. Generated type names must be
+unique among types, and factory names must be unique among values (a message
+`FooInput` beside `Foo`, two messages of one name in two packages, an interface
+whose function would be a reserved word or another interface's). Each is
+refused, naming what breaks the rule. Plain identifier property names are
+written directly. Other property names are quoted and escaped. Every other
+string from the description (JSON names that are not identifiers, enum names,
+method names, packages) is written only inside a string literal, in printable
+ASCII with everything else escaped, or in a comment, with `*/` broken, every
+`@` followed by a space (an `@` not already followed by white space or the end
+of the line is written `@ `, whatever follows it, so no tag a compiler or its
+tools act on, such as `@internal`, `@ts-expect-error`, `@deprecated`, `@type`
+or one with an escaped first letter such as `@\u0064eprecated`, survives in a
+comment, and an address such as `a@b.example` is written `a@ b.example`; the
+generator's own doc lines use no tags), and each
+control or direction-changing character written as `\u{...}`. Each type is
+walked once, so a message that holds itself ends.
+
+The work is bounded as well as the input. Everything the generator builds from
+the description whose size depends on it (a name, a comment, a type, a doc
+line, an entry in its maps and lists, the index of declarations, a refusal's
+words, and the file it writes) is charged to a budget of 8 MiB
+(`MOST_TEXT_BYTES`) before it is built, at the length it will have once
+escaped, on the way to a client and on the way to a refusal alike; past the
+budget the description is refused, naming it. Walking is work too: each walk
+of a type name or a package through the index is charged at the name's length
+before it is made, and a map entry's key and value are worked out once for the
+entry, however many fields use it. A qualified name for a refusal is
+made only when the refusal is returned. A duplicate interface names the earlier
+service as the base did, with one copy of its qualified name. The index
+borrows declaration names. Every file incurs its package-walk charge.
+Unreachable declarations are indexed and generate no TypeScript. (Decoding the description, which
+the runtime does too at install, comes before the budget and is held only to
+the 1 MiB input.)
+
+The runtime half needs `fetch`, `URL`, `TextEncoder` and `TextDecoder`:
+
+- `signIn({ url, ship?, code, label, fetch?, signal? })` posts a
+  `SignInRequest` to `/signin`, written by hand (a test holds it to the bytes
+  prost writes), and resolves to `{ ship, token }`: the `Ship`, and the
+  device's token. The token is shown this once: it is what `new Ship({ url,
+  token })` takes next time, to be kept where the platform keeps secrets and
+  never logged (nor the object holding it). The reply is read strictly: the
+  token only as a length-delimited field whose bytes are printable ASCII, the
+  device walked one level, a varint of at most ten bytes, the tenth only 0 or 1,
+  no groups, and a token of at least 32 characters (a ship's is 64 hexadecimal
+  digits); anything else is not a reply. `signIn` reads its options once, and
+  takes the global `fetch` once (bound to `globalThis`) when none is given,
+  before anything is awaited, so changing either while it waits changes
+  nothing; everything it rejects with is a `ShipError`, an address that cannot
+  work and no `fetch` among them. `new Ship({ url, ship?, token, fetch? })`
+  takes a token kept from before, at least 32 characters of printable ASCII,
+  and takes the global `fetch` once in the same way; being synchronous, it
+  throws a `TypeError` for options that cannot work, a shorter token among them
+  (without quoting it). With `ship` the paths are `/ships/<ship>/...`; without
+  it the host name is the ship (`ship_host_suffix`).
+- `ship.call(agent, iface, method, body, { signal? })` is one `POST` to the
+  door, JSON both ways, each part of the path percent-encoded. An empty part,
+  `.` or `..` (which would change the address asked) and text that is not
+  well-formed (half of a surrogate pair, in a part, a code or a label) are
+  refused before anything is sent. The client refuses a body when
+  `JSON.stringify` throws or returns no string, and refuses a number that is
+  not finite (NaN and the infinities go as the strings `"NaN"`, `"Infinity"`
+  and `"-Infinity"`). As `JSON.stringify` does, it leaves out an object property
+  that is `undefined`, writes an `undefined` array element as `null`, and writes
+  negative zero as `0`. The client never sends a call again by itself. The
+  `fetch` underneath may, in the cases its standard allows (an answer of 421
+  from something in front of the ship, for one); a ship itself never gives such
+  an answer. The client requests manual redirect handling and refuses a
+  response it can identify as redirected (`response.redirected`, or
+  `response.url` other than the address asked), starting to cancel its body
+  without waiting for that. What `fetch` hands back is read as something the
+  client did not make: an answer whose properties throw when read is a
+  `no-answer` (or `aborted`), and describing a rejected value never throws.
+  There is no time limit of the client's own: pass a signal to give up.
+- `ship.signOut()` posts `/signout`; any answer but 204 is thrown as a call's
+  failure is.
+- A call ends in exactly one of three ways. The reply (200, JSON). A
+  `ShipFault`, thrown when the agent said no: only a call makes one, and only
+  at the door's four fault statuses, 400, 404, 409 and 422, when the content
+  type is JSON and the body a JSON object with a string `code` and `message`;
+  it has `code`, `message` and `status`. `isFault(error, "no-name")` checks the
+  code at runtime and narrows the error to `ShipFault`. Or a `ShipError`,
+  thrown for everything else, with `status` (0 when no answer arrived, or
+  nothing was sent), the server's plain `text`, `retryAfterSeconds` from a
+  `Retry-After` header of decimal seconds that is a safe integer (on every
+  `ShipError` made from an answer, a redirect's among them), and `kind`:
+  `not-signed-in` (401, a wrong sign-in code
+  among them), `forbidden` (403), `not-found` (404 without a fault),
+  `too-large` (413), `locked` (429), `agent-broke` (502), `failed` (any other
+  status, a redirect, a reply that is not JSON, and everything refused before
+  sending), `no-answer` and `aborted`. A `no-answer` says: "Nothing came back.
+  This covers a ship that could not be reached at all as well as an answer lost
+  on the way; the client cannot tell them apart, so treat a command as one that
+  may have run." A reply that is not JSON is a `ShipError`, never a
+  `SyntaxError`.
+- The token is kept in a private field and sent only in the `Authorization`
+  header, never in an address. No error carries the transport's error as its
+  `cause` (its name and message go into `text`). Every `ShipError` and
+  `ShipFault` is made in one place, which hides the token as `[token]`, and
+  while signing in the code as `[code]`, in the whole text first, then cuts the
+  excerpt and composes the message, and hides them again in the final
+  `message`, `text` and `code` (a cut can spell what the whole text did not); a
+  text that would still show a secret after that is withheld. A code shorter
+  than 8 characters is not hidden, since hiding a short, ordinary word would
+  mangle the text around it.
+
+`clients/ts/generated/guestbook.ts` and `kit.ts` are the generator's output for
+the two typed agents, checked in, and held to a fresh run by a test.
+`clients/ts/examples/guestbook.ts` signs in, signs the book, reads the signature
+back, and is refused (`no-name`), caught by its code. After signing in, the
+example attempts to sign out in a finally block, including when a guestbook call
+fails. Run gives the commands that run it against the walk-through's ships.
 
 ## Storage
 
@@ -6009,6 +6306,171 @@ guestbook and the kit built as above, and in `runtime/src/api_tests.rs`,
   compile-time comparison of served and wired interfaces. And, in
   `proto/src/lib.rs`, how names turn into interfaces.
 
+The checks the runtime makes on a description at install, now in
+`ship_proto::describe` and shared with the client generator, are held by the
+runtime's own tests above, unchanged. `runtime/tests/describe_memory.rs`, a
+test binary of its own with a counting allocator, holds what the walk holds
+while it runs, not only what it keeps: a package of 60,000 bytes shared by
+3,000 services takes under 64 KiB for the walk and under 4 MiB for the
+runtime's whole reading, where a copy of the package for each service would be
+180 MB; and on a refusal (a first method streaming from its caller with a name
+of 200 KiB, and two logs with names of 100 KiB) the walk holds under 4 KiB and
+the whole reading no more than the decoded description and the one sentence.
+
+The TypeScript client (see A client for phones and scripts) is tested in
+`client-gen/src/tests.rs`, `client-gen/tests/examples.rs`,
+`client-gen/tests/memory.rs` and `runtime/tests/client_ts.rs`:
+
+- The generator over descriptions made in the tests: each kind of field and
+  each well-known type written as the JSON mapping has it, an alias by the
+  first name of its number, a map's entry not a type of its own, a log's types
+  and no function for it, only what a served interface reaches written and a
+  message holding itself ending, nested names, a method taking `Empty` taking
+  no input, an element type in parentheses unless it is a plain name (a list
+  of `ListValue`, of `FieldMask`), maps keyed by integers and bools saying how
+  their keys are read, `null` not offered for a singular `Value`, functions
+  JavaScript would call by itself or every object inherits, and types named as
+  globals, given a trailing `_` with the reason that applies (and a type really
+  named `Promise_` not said to be renamed), the metadata's keys computed, a
+  comment's tags (`@internal`, `@ts-expect-error`, `@deprecated`, `@type`,
+  `@\u0064eprecated`, an address, an `@` before a digit, a sign or a hidden
+  character) made harmless, the dictionary note on maps and `Struct` (a
+  method's direct result and a log's types among them) and the JSON value note
+  on `Value` and `ListValue`, a map entry used by 1,000 fields worked out once
+  and each walk of a long type name or package charged (the least budget a
+  description fits, found by halving, standing for the work: no timing);
+  every refusal, with its message (a description or module too large, a module
+  with no section, two or one that cannot be read, an agent's name that is not
+  one, each of the runtime's install checks through the shared code and which
+  is said first when a service breaks two, a description serving nothing, a
+  proto2 and an editions file, a type declared twice, nesting past 32 levels,
+  a method's type undeclared, an unsupported well-known type, a map entry or an
+  enum as a method's type, two methods of one name or making one function, a
+  field of no known type, a group, a field's type undeclared or not what it
+  says, an unsupported well-known type as a field, a map entry not repeated,
+  one without exactly a key and a value, with a bad key or a repeated value, a
+  field with no name, a required field, a `oneof` not declared, a spelling the
+  agent reads for two fields (two fields of one name among them), a field
+  written as `__proto__`, a field with
+  presence written as `toString`, a name that is not an identifier or is a
+  reserved word, a message `HolderInput` beside `Holder`, a message named as
+  one of the file's own types, two messages of one name in two packages,
+  `A.B` beside `A_B`, `Promise` beside `Promise_`, a message named as a log's
+  type, interfaces whose functions are reserved words or the same, a
+  description past a small budget, and a comment charged at its escaped length
+  past a budget twice its source would fit); a description whose strings try to break
+  out of string literals and comments, written safely and all in ASCII; and the
+  same bytes each time. The tests compare the string-literal, printable-text
+  and doc-comment length calculations with the text those helpers write. The well-known types' TypeScript is checked against
+  what `pbjson-types` writes and reads, NaN and the infinities among them.
+  `client-gen/tests/memory.rs` holds what the generator holds and allocates
+  while it works: a package of 60,000 bytes shared by 3,000 declarations no
+  interface reaches takes under 8 MiB at most; a package of 128 KiB with 2,000
+  methods taking and giving `Empty` allocates under four times the budget in
+  all; and a refusal past a small budget holds little more than that budget.
+- Over the real modules: the checked-in examples equal to a fresh run and
+  passing `--check --no-runtime`, the same bytes from a module and from its
+  section each time, and no `any` and no import in the generated code; the
+  command line writing both files or only the agent's, `--check` exiting 1 and
+  writing nothing when a file differs or is longer, a name that would make the
+  agent's file `ship.ts` refused before anything is written, a link at an
+  output's name replaced and its target left alone, a file it cannot read or
+  write exiting 2, and its other refusals exiting 2 with their words.
+- Under Node, against a real `Server` holding the guestbook and the kit, with
+  scripts in `clients/ts/test`, each printing the id of every case it
+  completes, held in Rust against the ids it must complete (an empty script is
+  shown to fail, and so is a case whose callback fails after an await, which
+  names itself and completes nothing): the pinned TypeScript checking the
+  runtime half, both
+  generated files and the example, strict and erasable syntax only, the
+  compiler shown to read `test/types.ts` with checking on, a control file shown
+  to fail to compile, with each
+  line of `test/types.ts` marked `@ts-expect-error` failing to compile (a wrong
+  field type, a misspelt enum name, a missing method, a field not there, a
+  64-bit integer given as a number, a 64-bit integer read as a number, a field
+  with presence read as always there, an alias that is not the first name,
+  appending to a repeated field on a reply, a history's state, an input for a
+  method taking `Empty`, a number for a timestamp, `null` for a singular
+  `Value`, a key other than `true` and `false` for a map keyed by bools, and
+  what `signIn` gives used as a ship). The generated-client tests exercise the
+  following guestbook and kit JSON cases: a signature with every kind of field
+  read back whole, 64-bit integers as a string and a bigint, defaults written
+  and unset fields left out, an enum by name and by number, one member of a
+  `oneof`, the optional `limit` left out and 0, a timestamp with and without an
+  offset, a wrapper, the declared JSON names, the method named `Type`, the
+  interfaces named `api`, `command` and `files`, `Empty` in and out, a second
+  interface, and every supported well-known type, singular and as a list,
+  both kinds of null and a list of nulls, NaN and the infinities in floats, and maps keyed by
+  integers and bools, through the kit's `WellKnown` (two spellings of one
+  integer key coming back as one). Then a refusal as a `ShipFault` with its
+  code, and the book unchanged after it and after Spoil; a question's fault; a
+  body the agent cannot read; a handler's `ship.` code as `app.ship.`; one case
+  for each `ShipError` kind, against the real server where it can say it (a
+  token it does not know, a wrong sign-in code, sign-in locked after five wrong
+  codes with how long to wait, a call after signing out and signing out twice,
+  no such agent, interface or method, a body over the limit, an agent whose
+  replies are not `CallReply`s, a refusal whose code breaks the rules, a name
+  that is not one), and against servers and transports on this machine made to
+  misbehave where it cannot (403, 429 with `Retry-After`, a 503 with one of ten
+  digits, one past the safe integers and one that is a date, a redirect with one,
+  fault bodies at 400, 404, 409 and 422 and none at any other status, in plain
+  text, with a code or a message that is not a string or missing, or an array
+  or `null` for a body, `/signin` and `/signout` never giving a fault, replies
+  that are not JSON, a redirect not followed and the address it named never
+  asked, a followed redirect refused while its body's cancellation is still
+  pending, an opaque redirect
+  of status 0, an answer whose properties throw when read, a rejection that
+  cannot be made a string (with a live and an aborted signal), nothing
+  listening, a server that closes before it answers and one that closes part
+  way through its answer, each sent once, an answer whose body fails after it
+  began, and a call abandoned before it is sent, even with a `fetch` that pays
+  no heed to signals, and while the server holds it); nothing sent for an
+  empty name, `.` or `..`, half of a surrogate pair in a part, a code, a label
+  or a ship's name, a body `JSON.stringify` cannot write, or a number that is
+  not finite, and a bigint and the path's parts written as they should be;
+  everything `signIn` rejects with a `ShipError`, its options read once
+  (changed while a gated answer waits, with nothing going to the second
+  address), and the global `fetch` taken once (replaced while a gated answer
+  waits); the token only in the `Authorization` header (the two requests seen
+  by method and path), written `[token]` where a transport's error, a server's
+  text, a fault's code and message quoted it, across the excerpt's cut, and
+  where the cut would spell it, no `cause` attached, and in no error, however it
+  is shown, nor in the ship printed; the code written `[code]` in what
+  `signIn` rejects with, and a code of 3 characters left as it is; a token
+  shorter than 32 characters refused without being shown, by the constructor and
+  in a sign-in reply; base64 with and without padding, empty, and with
+  leftover bits or a character outside the alphabet; the sign-in request byte
+  for byte as prost writes it (empty fields, a label of 300 bytes, characters
+  outside ASCII), the token read from a reply prost wrote with a device beside
+  it, and a valid reply followed by each malformed suffix (fixed-width fields
+  cut short among them) taken or refused as prost takes or refuses it, apart
+  from a group and a token whose bytes are not printable ASCII, which the
+  client refuses on purpose; a client generated from an untrusted description
+  whose every string tries to break out, and whose comment holds tags a
+  compiler or its tools act on, type-checking, keeping that field when
+  declarations are emitted with `stripInternal`, no tag with a name and no
+  deprecated tag on that field as the pinned compiler's API reads it (beside a
+  control whose escaped `@\u0064eprecated` it does read), loading, and holding each
+  string exactly, with nothing of it run on loading or on calling; a client whose service is
+  `Then`, whose methods are named as functions JavaScript calls by itself and
+  whose messages are named as globals, type-checking, imported, awaited,
+  written as JSON and made a string with nothing called, and with `__proto__`
+  a key of its own in its metadata; a ship named by its host name
+  (`zod.localhost`, which Node resolves to this machine), called with no ship
+  in the path; and the example script. The example tests check that the device
+  list is empty after a successful run and after a call to an unknown agent
+  fails.
+- Without `node` on the path, each test that needs it prints one loud line,
+  past the harness's capture, and passes, unless `SHIP_REQUIRE_NODE=1` is set,
+  when it fails. The probe for `node`, `npm ci`, each script and each type
+  check run under a deadline in a process group of their own, and the whole
+  group is killed and the child waited for when it ends, when the deadline
+  passes, or when the test fails, so a descendant that kept the output open
+  cannot hold the test (shown with a launcher that leaves a sleep behind). The type checks install the pinned TypeScript
+  (`clients/ts/package.json` and its lockfile; `node_modules/` is not checked
+  in) with `npm ci` when it is missing, and say so the same way when that
+  cannot be done.
+
 The load test (`runtime/src/bin/loadtest.rs`) takes `--ships` (500),
 `--active` (50), `--events` (20,000), `--threads` (8), `--max-awake` (64),
 `--sync full|normal` (full), `--wasm`, `--kernel`, and `--dir` (a new
@@ -6578,8 +7040,6 @@ These are stated in the source.
   written as JSON (see JSON, as the generated code reads and writes it, for
   this and the other edges of the tool, which is not made to conform beyond
   what it does).
-- There is no generated client for phones or the web yet: a device writes the
-  JSON by hand, from the description it can fetch.
 - Log entries over HTTP, and questions to other ships through `/ask/...`, are
   still raw bytes: the door passes only calls to methods.
 - Nothing checks that a new version of a description is compatible with the
@@ -6636,6 +7096,45 @@ These are stated in the source.
   bytes, where it was 218,746 before it had JSON, and a method and fields
   fewer), and reading and writing JSON costs the agent's own
   fuel, time and memory, within the event's limits.
+- A command sent from a device through the TypeScript client is not
+  exactly-once, and unknown when its answer is lost. The client never sends a
+  call again by itself. The `fetch` underneath may, in the cases its standard
+  allows (an answer of 421 from something in front of the ship, for one); a
+  ship itself never gives such an answer. A dependency-free client cannot make
+  `fetch` send at most once: sending again safely would need a command id the
+  ship remembers, which is not built.
+- On React Native the platform follows redirects by itself (`redirect:
+  "manual"` has no effect there), so a server that redirects receives the token
+  at the address it redirects to before the client can refuse the answer. A
+  ship never redirects the requests this client sends: a protobuf `POST` to
+  `/signin`, and a `POST` with a bearer token to `/signout` or the door.
+- A web page in a browser cannot use the TypeScript client unless it is the
+  ship's own page: the server answers no CORS preflight, a cookie-authenticated
+  `POST` must come from the ship's own page, and the ship has no way to serve an
+  app's page. Phone apps and scripts are not browsers and are not affected.
+- The generator produces TypeScript clients for commands and questions. Log
+  entries and cross-ship questions still use raw protobuf. There is no Swift or
+  Kotlin client, and nothing is on npm.
+- The TypeScript client is types and thin calls; it does not check values
+  against the schema. For a map keyed by integers, two spellings of one number,
+  such as `1` and `01`, are one key to the ship, and one of the two values is
+  lost.
+- The ship writes a 64-bit integer as a decimal string. The TypeScript client
+  takes a decimal string or a bigint and sends a JSON string; it takes no
+  number, since a number past 2^53 is rounded on its way out.
+- Replies have the JSON shape of the method's output. Maps, `Struct` values
+  and object-valued `JsonValue` members are ordinary JavaScript objects. When a
+  key comes from outside the program, look it up with `Object.hasOwn`, because
+  a name every object inherits, such as `toString`, otherwise reads as a
+  function.
+- The generator refuses a field written in JSON as `__proto__`, and a field
+  with presence written as a name JavaScript calls by itself or every object
+  inherits (`toString`, `constructor` and the like), since a reply without it
+  would seem to hold one. It renames, with a trailing `_`, a function named as
+  one JavaScript calls by itself or one every object inherits, and a type named
+  as a global the file uses.
+- The client trusts the ship it signed in to. A description from a ship one
+  does not trust is only as good as the generator's guards.
 
 ## License
 

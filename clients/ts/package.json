@@ -1,0 +1,9 @@
+{
+  "name": "ship-client-ts",
+  "private": true,
+  "description": "The TypeScript client for a ship: the runtime half (ship.ts), generated examples, an example script, and the tests' type checks. Nothing here is published.",
+  "type": "module",
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}

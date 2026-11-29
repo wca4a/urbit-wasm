@@ -1112,11 +1112,8 @@ fn canonical_ship(name: &str) -> Result<String, Error> {
 }
 
 fn check_agent_name(name: &str) -> Result<(), Error> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.as_bytes()[0].is_ascii_lowercase()
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if ok { Ok(()) } else { Err(Error::InvalidName(name.to_string())) }
+    // The rule is `ship_proto::is_agent_name`, shared with the client generator.
+    if ship_proto::is_agent_name(name) { Ok(()) } else { Err(Error::InvalidName(name.to_string())) }
 }
 
 fn require_exports(module: &AgentModule, names: &[&str]) -> Result<(), Error> {

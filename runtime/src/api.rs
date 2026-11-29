@@ -20,20 +20,19 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use prost_types::method_options::IdempotencyLevel;
-use prost_types::FileDescriptorSet;
 use ship_proto::call_reply::Result as Replied;
-use ship_proto::{interface_of_service, Call, CallReply, Fault, Manifest, Message};
-use wasmparser::{Parser, Payload};
+use ship_proto::describe::{self as rules, Kind, SectionError};
+use ship_proto::{Call, CallReply, Fault, Manifest, Message};
 
 use crate::{check_agent_name, check_target, lock, Error, Runtime};
 
-/// The custom section a module carries its description in.
-pub const SECTION: &str = "ship.api.v1";
+/// The custom section a module carries its description in (`ship_proto::describe::SECTION`).
+pub const SECTION: &str = rules::SECTION;
 
 /// The most `Config::max_api_bytes` may be: a larger setting is held to this when the runtime
-/// opens. A description is the text of a few proto files compiled; this is far beyond any.
-pub const MOST_API_BYTES: usize = 1 << 20;
+/// opens. A description is the text of a few proto files compiled; this is far beyond any. The
+/// same number is the most the client generator reads (`ship_proto::describe::MOST_API_BYTES`).
+pub const MOST_API_BYTES: usize = rules::MOST_API_BYTES;
 
 /// How many descriptions are kept, one for each module, the least recently used let go first.
 pub const CACHE_ENTRIES: usize = 32;
@@ -75,7 +74,7 @@ impl Interface {
 
 /// A name with its package in front, if it has one.
 fn qualified(package: &str, name: &str) -> String {
-    if package.is_empty() { name.to_string() } else { format!("{package}.{name}") }
+    rules::qualified(package, name)
 }
 
 /// A module's description, as the runtime reads it: the bytes as the module carries them, and
@@ -117,69 +116,63 @@ impl Description {
 
 /// The bytes of a module's `ship.api.v1` section: `None` if it has none, and an error if it
 /// has more than one, if the section is larger than `limit`, or if the module cannot be read.
+/// The reading is `ship_proto::describe::section`, shared with the client generator; the words
+/// are the runtime's.
 pub fn section(module: &[u8], limit: usize) -> Result<Option<&[u8]>, String> {
-    let mut found = None;
-    for payload in Parser::new(0).parse_all(module) {
-        let payload = payload.map_err(|e| format!("the module cannot be read: {e}"))?;
-        if let Payload::CustomSection(reader) = payload {
-            if reader.name() != SECTION {
-                continue;
-            }
-            if found.is_some() {
-                return Err(format!("the module has more than one {SECTION} section"));
-            }
-            if reader.data().len() > limit {
-                return Err(format!("its description is {} bytes, and this runtime takes at most {limit} (max_api_bytes)", reader.data().len()));
-            }
-            found = Some(reader.data());
-        }
-    }
-    Ok(found)
+    rules::section(module, limit).map_err(|error| match error {
+        SectionError::Unreadable(e) => format!("the module cannot be read: {e}"),
+        SectionError::MoreThanOne => format!("the module has more than one {SECTION} section"),
+        SectionError::TooLarge { bytes, limit } => format!("its description is {bytes} bytes, and this runtime takes at most {limit} (max_api_bytes)"),
+    })
 }
 
 /// Read a description's services and check them against the rules: it decodes as a
 /// `FileDescriptorSet` (prost's own decoder, with its limit on nesting); every service's name
 /// turns into an interface name; no method streams from its caller; a service has at most one
 /// streaming method (its log); and no two services are the same interface. Nothing else in it is
-/// looked at: whether its types resolve, its messages, options and extensions. It is one pass
-/// over the section, with a sorted insert per service and method.
+/// looked at: whether its types resolve, its messages, options and extensions. The checks are
+/// `ship_proto::describe`, shared with the client generator. It is one pass over the section,
+/// each service kept as soon as it passes, with a sorted insert per service and method; the
+/// check that no two services are one interface looks in what is kept.
 pub fn describe(bytes: &[u8]) -> Result<Description, String> {
-    let set = FileDescriptorSet::decode(bytes).map_err(|e| format!("the description is not a FileDescriptorSet: {e}"))?;
-    let mut interfaces = BTreeMap::new();
-    for file in &set.file {
-        // Kept once for the file, and shared by its services.
-        let package: Arc<str> = Arc::from(file.package());
-        for service in &file.service {
-            let full = || qualified(&package, service.name());
-            let Some(name) = interface_of_service(service.name()) else {
-                return Err(format!("service {} does not turn into a valid interface name", full()));
-            };
-            let mut methods = BTreeMap::new();
-            let mut log: Option<&str> = None;
-            for method in &service.method {
-                if method.client_streaming() {
-                    return Err(format!("method {}.{} streams from its caller", full(), method.name()));
-                }
-                let kind = if method.server_streaming() {
-                    if let Some(first) = log {
-                        return Err(format!("service {} has two streaming methods, {first} and {}: an interface has at most one log", full(), method.name()));
-                    }
-                    log = Some(method.name());
-                    MethodKind::Log
-                } else if method.options.as_ref().is_some_and(|options| options.idempotency_level() == IdempotencyLevel::NoSideEffects) {
-                    MethodKind::Question
-                } else {
-                    MethodKind::Command
-                };
-                methods.insert(method.name().to_string(), kind);
-            }
-            if let Some(other) = interfaces.get(&name).map(Interface::service) {
-                return Err(format!("services {other} and {} are both the interface {name:?}", full()));
-            }
-            interfaces.insert(name.clone(), Interface { name, package: package.clone(), local: service.name().to_string(), methods });
-        }
+    let set = rules::decode(bytes).map_err(|e| e.sentence())?;
+    let mut kept = Kept { interfaces: BTreeMap::new(), package: None };
+    rules::services(&set, &mut kept).map_err(|e| e.sentence())?;
+    Ok(Description { bytes: bytes.to_vec(), interfaces: kept.interfaces })
+}
+
+/// What `describe` keeps as the shared walk hands it each service: the interfaces, and the
+/// package of the file being walked, made once for the file and shared by its services.
+struct Kept {
+    interfaces: BTreeMap<String, Interface>,
+    package: Option<(usize, Arc<str>)>,
+}
+
+impl<'a> rules::Sink<'a> for Kept {
+    fn earlier(&self, interface: &str) -> Option<String> {
+        self.interfaces.get(interface).map(Interface::service)
     }
-    Ok(Description { bytes: bytes.to_vec(), interfaces })
+
+    fn keep(&mut self, found: rules::Service<'a>) {
+        let mut methods = BTreeMap::new();
+        for method in &found.service.method {
+            let kind = match rules::kind(method) {
+                Kind::Command => MethodKind::Command,
+                Kind::Question => MethodKind::Question,
+                Kind::Log => MethodKind::Log,
+            };
+            methods.insert(method.name().to_string(), kind);
+        }
+        let package = match &self.package {
+            Some((file, package)) if *file == found.file_index => package.clone(),
+            _ => {
+                let package: Arc<str> = Arc::from(found.file.package());
+                self.package = Some((found.file_index, package.clone()));
+                package
+            }
+        };
+        self.interfaces.insert(found.interface.clone(), Interface { name: found.interface, package, local: found.service.name().to_string(), methods });
+    }
 }
 
 /// The check made when an agent is installed: a module with no description is untyped and

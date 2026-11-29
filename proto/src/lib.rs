@@ -5,8 +5,18 @@ pub use prost::Message;
 
 include!(concat!(env!("OUT_DIR"), "/ship.v1.rs"));
 
+#[cfg(feature = "describe")]
+pub mod describe;
+
 /// The longest interface name the kernel and the runtime accept.
 pub const MAX_INTERFACE_BYTES: usize = 128;
+
+/// Whether a name is one the runtime takes for an agent: 1 to 64 bytes, starting with a small
+/// letter, of small letters, digits and `-`. Shared by the runtime and the client generator, so
+/// that the two never disagree.
+pub fn is_agent_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.as_bytes()[0].is_ascii_lowercase() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 /// The interface a `service` in an agent's description stands for: the service's name turned
 /// from CamelCase into lower-case words joined by `-` (`GroupChat` is `group-chat`), or `None`
@@ -51,6 +61,16 @@ pub fn interface_of_service(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::interface_of_service as of;
+
+    #[test]
+    fn agent_names_are_held_to_one_rule() {
+        for name in ["a", "book", "my-book-2", "a-", &"a".repeat(64)] {
+            assert!(super::is_agent_name(name), "{name}");
+        }
+        for name in ["", "Book", "9lives", "-a", "a_b", "a.b", "a/b", "caf\u{e9}", &"a".repeat(65)] {
+            assert!(!super::is_agent_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn service_names_turn_into_interface_names() {

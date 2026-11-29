@@ -1,0 +1,27 @@
+[package]
+name = "ship-client-gen"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+# Built for the machine doing the build: it reads an agent's description and writes TypeScript.
+[lib]
+name = "ship_client_gen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ship-client-gen"
+path = "src/main.rs"
+
+[dependencies]
+# The checks a description must pass, the same code the runtime runs at install.
+ship-proto = { path = "../proto", features = ["describe"] }
+prost-types = "0.14"
+# The lowerCamelCase pbjson-build gives a field with no declared JSON name, the same version.
+heck = "0.5"
+
+[dev-dependencies]
+prost = "0.14"
+# The well-known types as the SDK writes them in JSON, to check the TypeScript given for each.
+pbjson-types = "0.9"
+serde_json = "1"

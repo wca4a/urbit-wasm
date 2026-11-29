@@ -14,7 +14,7 @@ use ship_sdk::{invocation, kv};
 ship_sdk::include_api!();
 
 use api::kit::_interfaces::{api_api, command_api, files_api, kit_api};
-use api::kit::{BorrowRequest, Haul, Name, Stamped};
+use api::kit::{BorrowRequest, Everything, Haul, Name, Stamped};
 
 /// The type that implements every interface the kit serves.
 struct Kit;
@@ -79,6 +79,10 @@ impl kit_api::Handlers for Kit {
 
     fn refuse(request: Name) -> Result<Name, Fault> {
         Err(fault(&request.name, &request.nickname))
+    }
+
+    fn well_known(request: Everything) -> Result<Everything, Fault> {
+        Ok(request)
     }
 }
 

@@ -1,0 +1,2 @@
+# The one dev dependency (typescript), installed by `npm ci` for the type checks.
+node_modules/
