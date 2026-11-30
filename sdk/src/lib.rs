@@ -611,7 +611,7 @@ macro_rules! typed_agent {
         const _: () = {
             #[export_name = "read"]
             pub unsafe extern "C" fn __ship_export(ptr: *mut u8, len: u32) -> u64 {
-                $crate::__handle(ptr, len, |payload| $crate::api::__read(payload, &[$((<$interface as $crate::api::Serve<$handlers>>::INTERFACE, (<$interface as $crate::api::Serve<$handlers>>::command as $crate::api::Dispatch, <$interface as $crate::api::Serve<$handlers>>::read as $crate::api::Dispatch))),+]))
+                $crate::__handle(ptr, len, |payload| $crate::api::__read_by(payload, &[$((<$interface as $crate::api::Serve<$handlers>>::INTERFACE, (<$interface as $crate::api::Serve<$handlers>>::read as $crate::api::Dispatch, <$interface as $crate::api::Serve<$handlers>>::render as $crate::api::Renderer))),+]))
             }
         };
         const _: () = {

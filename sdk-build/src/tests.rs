@@ -138,8 +138,8 @@ fn what_is_written_serves_the_served_and_only_calls_the_called() {
     let scratch = Scratch::new(
         "written",
         &[
-            ("api/book.proto", "syntax = \"proto3\";\npackage book.v1;\nimport \"shared.proto\";\n// Signatures.\nservice Book {\n  // Sign it.\n  rpc Sign(shared.Thing) returns (shared.Thing);\n  rpc Look(shared.Thing) returns (shared.Thing) { option idempotency_level = NO_SIDE_EFFECTS; }\n  rpc Log(shared.Thing) returns (stream shared.Thing);\n}\n"),
-            ("api/shared.proto", "syntax = \"proto3\";\npackage shared;\n// Not the book's.\nservice Ledger { rpc Add(Thing) returns (Thing); }\nmessage Thing { string word = 1; }\n"),
+            ("api/book.proto", "syntax = \"proto3\";\npackage book.v1;\nimport \"shared.proto\";\n// Signatures.\nservice Book {\n  // Sign it.\n  rpc Sign(shared.Thing) returns (shared.Thing);\n  rpc Look(shared.Thing) returns (shared.Thing) { option idempotency_level = NO_SIDE_EFFECTS; }\n  rpc Log(shared.State) returns (stream shared.Thing);\n}\n"),
+            ("api/shared.proto", "syntax = \"proto3\";\npackage shared;\n// Not the book's.\nservice Ledger { rpc Add(Thing) returns (Thing); }\nmessage Thing { string word = 1; }\nmessage State { int64 count = 1; }\n"),
             ("other/ledger.proto", "syntax = \"proto3\";\npackage ledger;\nservice Ledger { rpc Add(Entry) returns (Entry); rpc Entries(Entry) returns (stream Entry); }\nmessage Entry { int64 amount = 1; }\n"),
         ],
     );
@@ -152,7 +152,7 @@ fn what_is_written_serves_the_served_and_only_calls_the_called() {
     let set = FileDescriptorSet::decode(&*bytes).unwrap();
     assert_eq!(set.file.iter().map(|file| file.name()).collect::<Vec<_>>(), ["shared.proto", "book.proto"]);
     assert!(set.file[0].service.is_empty());
-    assert_eq!(set.file[0].message_type.iter().map(|message| message.name()).collect::<Vec<_>>(), ["Thing"]);
+    assert_eq!(set.file[0].message_type.iter().map(|message| message.name()).collect::<Vec<_>>(), ["Thing", "State"]);
     let shared_comments: Vec<&str> = set.file[0].source_code_info.iter().flat_map(|info| info.location.iter().map(|location| location.leading_comments())).collect();
     assert!(!shared_comments.contains(&" Not the book's.\n"), "{shared_comments:?}");
     let comments: Vec<&str> = set.file[1].source_code_info.as_ref().unwrap().location.iter().map(|location| location.leading_comments()).collect();
@@ -170,9 +170,26 @@ fn what_is_written_serves_the_served_and_only_calls_the_called() {
     for wanted in ["pub mod book_api {", "pub const INTERFACE: &str = \"book\";", "pub trait Handlers {", "fn sign(", "fn look(", "pub trait Checkpoint {", "impl<H: Handlers + Checkpoint> ::ship_sdk::api::Serve<H> for Interface", "__request(method, body, json)", "pub fn append(entry: &Entry) -> u64", "pub mod sign {", "pub fn send_to_for_reply(", "pub fn receipt(", "pub mod look {", "pub fn ask(", "pub fn answered(", "pub type Entry = super::super::super::super::super::shared::Thing;", "pub mod _interfaces {"] {
         assert!(book.contains(wanted), "{wanted:?} not in\n{book}");
     }
+    // The served interface with a log renders it for the owner through an entry of its own,
+    // handed the invocation, decoding entries as the entry type and the state as the state type,
+    // each in its own place (the two types told apart, so that swapping them shows);
+    // `read` never renders: its arms are the methods' and the unknown method's alone. (prost-build
+    // formats the file, so the code is compared with its white space taken out.)
+    let flat: String = book.split_whitespace().collect();
+    let render = "fnrender(invocation:&::ship_sdk::api::Invocation,body:&[u8],json:bool,)->::core::result::Result<::std::vec::Vec<u8>,::ship_sdk::api::Fault>{::ship_sdk::api::__render(INTERFACE,invocation,body,json,::ship_sdk::api::__piece::<super::super::super::super::shared::Thing,>,::core::option::Option::Some(::ship_sdk::api::__piece::<super::super::super::super::shared::State,>,),)}";
+    assert_eq!(flat.matches(render).count(), 1, "{book}");
+    assert!(!flat.contains("RENDER=>"), "{book}");
+    // `read`'s own match, whole: one arm for each of the interface's methods and one for a method
+    // it does not have, and no other, however an extra arm might be spelt.
+    let read = &flat[flat.find("fnread(").expect("a read")..flat.find("fnrender(").expect("a render")];
+    assert_eq!(
+        read,
+        "fnread(method:&str,body:&[u8],json:bool,)->::core::result::Result<::std::vec::Vec<u8>,::ship_sdk::api::Fault>{let_=(body,json);matchmethod{\"Look\"=>{::ship_sdk::api::__reply(<HasHandlers>::look(::ship_sdk::api::__request(method,body,json)?,),json,)}\"Sign\"=>{::core::result::Result::Err(::ship_sdk::api::__wrong_kind(INTERFACE,method,\"acommand\"),)}_=>{::core::result::Result::Err(::ship_sdk::api::__no_such_method(INTERFACE,method),)}}}",
+        "{book}"
+    );
     let ledger = std::fs::read_to_string(out.join("ship_api/prost/ledger.rs")).unwrap();
     assert!(ledger.contains("pub mod ledger_api {") && ledger.contains("pub mod add {") && ledger.contains("pub fn next_on("), "{ledger}");
-    for unwanted in ["pub trait Handlers", "Serve<H>", "pub fn append(", "pub fn share("] {
+    for unwanted in ["pub trait Handlers", "Serve<H>", "pub fn append(", "pub fn share(", "RENDER"] {
         assert!(!ledger.contains(unwanted), "{unwanted:?} in\n{ledger}");
     }
     // Every message has its JSON form, beside it.

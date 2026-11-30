@@ -18,15 +18,18 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::source_code_info::Location;
 use prost_types::{DescriptorProto, EnumDescriptorProto, EnumValueDescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MethodDescriptorProto, ServiceDescriptorProto, SourceCodeInfo};
+use runtime::api::{Called, Encoding};
+use runtime::net::{Directory, NetConfig, Network};
 use runtime::server::{Server, ServerConfig};
 use runtime::{Config, Durability, Manifest, Provide, Runtime, Use};
-use ship_proto::{Device, Message, SignInReply, SignInRequest};
+use ship_proto::{call_reply, CallReply, Device, Fault, Message, SignInReply, SignInRequest};
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -418,7 +421,7 @@ fn the_runtime_half_the_generated_clients_and_the_example_type_check() {
     // The compiler really checks the negative cases: test/types.ts is in the files it reads, and
     // checking is not turned off, as the compiler itself shows the settings it took.
     let listed = node(&[tsc.as_os_str(), &os("-p"), &os("tsconfig.json"), &os("--listFilesOnly")], &[]);
-    for file in ["ship.ts", "generated/guestbook.ts", "generated/kit.ts", "examples/guestbook.ts", "test/types.ts"] {
+    for file in ["ship.ts", "generated/guestbook.ts", "generated/kit.ts", "examples/guestbook.ts", "examples/follow.ts", "test/types.ts"] {
         assert!(listed.lines().any(|line| line.ends_with(&format!("clients/ts/{file}"))), "{file} is not among the files checked:\n{listed}");
     }
     let shown: serde_json::Value = serde_json::from_str(&node(&[tsc.as_os_str(), &os("-p"), &os("tsconfig.json"), &os("--showConfig")], &[])).unwrap();
@@ -766,4 +769,245 @@ fn the_example_signs_reads_back_is_refused_and_always_signs_out() {
     assert!(ran.status.is_some_and(|status| !status.success()), "{}\n{}", ran.out, ran.err);
     assert!(ran.err.contains("not-found"), "{}", ran.err);
     assert!(live.rt.devices("~zod").unwrap().is_empty(), "the device was left signed in");
+}
+
+/// A module carrying the guestbook's description whose `read` answers every call as a module built
+/// before rendering does: `ship.no-such-method`.
+fn built_before_rendering() -> Vec<u8> {
+    canned(&CallReply { result: Some(call_reply::Result::Fault(Fault { code: "ship.no-such-method".into(), message: "guestbook has no method \"ship.render\"".into() })) }.encode_to_vec())
+}
+
+/// A module carrying the guestbook's description whose `read` answers every call with `reply`.
+fn canned(reply: &[u8]) -> Vec<u8> {
+    let reply = reply.to_vec();
+    let data: String = reply.iter().map(|b| format!("\\{b:02x}")).collect();
+    let wat = format!(
+        "(module (memory (export \"memory\") 2) (data (i32.const 16) \"{data}\") (func (export \"alloc\") (param i32) (result i32) (i32.const 4096)) (func (export \"handle\") (param i32 i32) (result i64) (i64.const 0)) (func (export \"read\") (param i32 i32) (result i64) (i64.or (i64.shl (i64.const 16) (i64.const 32)) (i64.const {}))))",
+        reply.len()
+    );
+    let description = ship_client_gen::description_of(&wasm("guestbook")).unwrap().to_vec();
+    with_section(&wat::parse_str(wat).unwrap(), "ship.api.v1", &description)
+}
+
+/// A server that a thread stops and starts again on the same address when the script asks it to
+/// (a file named `restart` in `dir`), saying it has done so (a file named `restarted`). The thread
+/// is stopped and waited for when this is dropped, so nothing is left running.
+struct Restarter {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Restarter {
+    fn new(rt: Arc<Runtime>, server: Server, dir: PathBuf) -> Restarter {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let addr = server.addr();
+            let mut server = Some(server);
+            let mut restarted = false;
+            while !stopping.load(Ordering::SeqCst) {
+                if !restarted && dir.join("restart").exists() {
+                    drop(server.take());
+                    // The same address again, as soon as it can be had.
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    server = loop {
+                        match Server::start(rt.clone(), ServerConfig { addr: addr.to_string(), ..ServerConfig::default() }) {
+                            Ok(server) => break Some(server),
+                            Err(e) if Instant::now() < deadline => {
+                                let _ = e;
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            Err(e) => panic!("the server could not be started again at {addr}: {e}"),
+                        }
+                    };
+                    fs::write(dir.join("restarted"), "").unwrap();
+                    restarted = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(server);
+        });
+        Restarter { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for Restarter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_log_is_read_and_followed_through_the_generated_client() {
+    if !node_here() {
+        return;
+    }
+    let dir = TempDir::new("logs");
+    let rt = Arc::new(Runtime::open(&dir.0, Config { durability: Durability::Normal, checkpoint_min_bytes: 500, ..Config::default() }).unwrap());
+    let kernel = rt.add_module(&wasm("kernel")).unwrap();
+    rt.create_ship("~zod", &kernel).unwrap();
+    let book = rt.add_module(&wasm("guestbook")).unwrap();
+    for agent in ["small", "book", "empty", "old", "fake"] {
+        rt.install("~zod", agent, &book, &guestbook_manifest()).unwrap();
+    }
+    // `old` and `fake` each hold an entry, and then run another module: `old` one built before
+    // rendering, and `fake` the counter carrying the guestbook's description, whose replies are
+    // not CallReplies.
+    for agent in ["old", "fake"] {
+        assert!(matches!(rt.call_method("~zod", agent, "guestbook", "Sign", br#"{"signature": {"name": "before"}}"#, Encoding::Json), Ok(Called::Reply(_))));
+    }
+    let old = rt.add_module(&built_before_rendering()).unwrap();
+    rt.install("~zod", "old", &old, &guestbook_manifest()).unwrap();
+    let description = ship_client_gen::description_of(&wasm("guestbook")).unwrap().to_vec();
+    let fake = rt.add_module(&with_section(&wasm("counter"), "ship.api.v1", &description)).unwrap();
+    rt.install("~zod", "fake", &fake, &guestbook_manifest()).unwrap();
+    let code = rt.new_signin_code("~zod", Duration::from_secs(600)).unwrap();
+    let (token, _) = rt.sign_in_once("~zod", &code, "the log tests").unwrap();
+    let server = Server::start(rt.clone(), ServerConfig::default()).unwrap();
+    let url = format!("http://{}", server.addr());
+    let restarts = TempDir::new("logs-restart");
+    let _restarter = Restarter::new(rt.clone(), server, restarts.0.clone());
+    script(
+        "test/logs.mjs",
+        &[("SHIP_URL", url), ("SHIP_NAME", "zod".into()), ("SHIP_TOKEN", token), ("SHIP_RESTART_DIR", restarts.0.to_string_lossy().into_owned())],
+        &[
+            "entries-values-undecoded-and-head",
+            "entries-after-and-max-bytes",
+            "checkpoint-none-and-a-history-has-no-function-for-one",
+            "trimmed-is-a-value-and-the-checkpoint-carries-on",
+            "follow-across-a-trim",
+            "follow-no-duplicate-and-no-gap-under-appends-racing-the-poll",
+            "follow-across-a-503",
+            "follow-across-no-answer",
+            "follow-aborted-mid-wait-ends-without-error",
+            "follow-yields-only-answers-that-hold-entries",
+            "follow-aborted-while-it-pauses-ends-without-error",
+            "follow-paces-answers-that-come-back-empty-at-once",
+            "follow-gives-no-step-for-an-empty-answer",
+            "follow-yields-nothing-once-aborted-while-an-answer-was-on-its-way",
+            "follow-ends-without-error-once-aborted-while-a-checkpoint-was-on-its-way",
+            "follow-asks-again-only-after-its-own-503",
+            "follow-refuses-a-history-that-does-not-add-up",
+            "what-is-handed-out-is-made-from-what-was-checked",
+            "what-the-client-takes-as-base64-its-decoder-decodes",
+            "the-token-never-shows-on-these-routes",
+            "guards-on-what-the-platform-hands-over",
+            "follow-throws-anything-else",
+            "not-supported-agent-broke-and-not-found",
+            "options-refused-before-anything-is-sent",
+            "answers-not-what-was-asked-for-are-refused",
+            "follow-a-server-that-answers-short-prefixes",
+            "follow-across-a-server-restart",
+            "token-never-shows",
+        ],
+    );
+    assert!(restarts.0.join("restarted").exists(), "the server was never restarted");
+}
+
+#[test]
+fn questions_go_to_another_ships_agent_through_the_generated_client() {
+    if !node_here() {
+        return;
+    }
+    let dirs = (TempDir::new("asker-a"), TempDir::new("asker-b"));
+    let directory = Directory::new();
+    let make = |dir: &TempDir, ship: &str| {
+        let rt = Arc::new(Runtime::open(&dir.0, Config { durability: Durability::Normal, ..Config::default() }).unwrap());
+        let kernel = rt.add_module(&wasm("kernel")).unwrap();
+        let book = rt.add_module(&wasm("guestbook")).unwrap();
+        rt.create_ship(ship, &kernel).unwrap();
+        rt.install(ship, "book", &book, &guestbook_manifest()).unwrap();
+        rt
+    };
+    let a = make(&dirs.0, "~zod");
+    let a_net = Network::start(a.clone(), directory.clone(), NetConfig::default()).unwrap();
+    directory.set("~zod", a.public_key("~zod").unwrap(), a_net.addr()).unwrap();
+    let b = make(&dirs.1, "~nec");
+    let b_net = Network::start(b.clone(), directory.clone(), NetConfig::default()).unwrap();
+    directory.set("~nec", b.public_key("~nec").unwrap(), b_net.addr()).unwrap();
+    assert!(matches!(a.call_method("~zod", "book", "guestbook", "Sign", br#"{"signature": {"name": "on zod"}}"#, Encoding::Json), Ok(Called::Reply(_))));
+    let code = b.new_signin_code("~nec", Duration::from_secs(600)).unwrap();
+    let (token, _) = b.sign_in_once("~nec", &code, "the asker tests").unwrap();
+    let server = Server::start(b.clone(), ServerConfig::default()).unwrap();
+    script(
+        "test/asker.mjs",
+        &[("SHIP_URL", format!("http://{}", server.addr())), ("SHIP_NAME", "nec".into()), ("SHIP_TOKEN", token), ("SHIP_OTHER", "zod".into())],
+        &[
+            "reply-from-the-other-ships-agent",
+            "each-fault-by-its-status",
+            "a-command-is-refused-there-and-not-run",
+            "forbidden-by-the-other-ships-rules",
+            "unreachable",
+            "too-large",
+            "refused-before-anything-is-sent",
+            "within-goes-in-the-address",
+            "each-status-of-the-route-as-its-own-kind",
+            "a-recognised-word-decides-before-the-body",
+            "only-a-question-reads-ship-outcome",
+            "the-token-never-shows-on-a-question",
+            "never-sent-again-by-the-client",
+            "the-ship-itself-is-still-called-as-before",
+            "token-never-shows",
+        ],
+    );
+    drop(server);
+    drop((a_net, b_net));
+}
+
+#[test]
+fn the_follow_example_prints_each_signature_and_signs_out() {
+    if !node_here() {
+        return;
+    }
+    let live = Live::new("follow-example", ServerConfig::default());
+    // An entry that is not a signature, and two signatures, there before it starts. Asked for one
+    // signature, it prints the entry that is not one (not counting it) and the first signature,
+    // and stops there, though the second came in the same answer.
+    assert!(matches!(live.rt.call_method("~zod", "guestbook", "guestbook", "Scribble", br#"{"raw": "//8="}"#, Encoding::Json), Ok(Called::Reply(_))));
+    for name in ["first to sign", "second to sign"] {
+        let body = format!(r#"{{"signature": {{"name": "{name}"}}}}"#);
+        assert!(matches!(live.rt.call_method("~zod", "guestbook", "guestbook", "Sign", body.as_bytes(), Encoding::Json), Ok(Called::Reply(_))));
+    }
+    let out = node(&[&os("examples/follow.ts"), &os(&live.url()), &os("zod"), &os(&live.code()), &os("guestbook"), &os("1")], &[]);
+    assert!(out.contains("Entry 1 could not be read as a signature: "), "{out}");
+    assert!(out.contains("Entry 2: signature 1 by first to sign.\n"), "{out}");
+    assert!(!out.contains("second to sign"), "{out}");
+    let out = node(&[&os("examples/follow.ts"), &os(&live.url()), &os("zod"), &os(&live.code()), &os("guestbook"), &os("2")], &[]);
+    assert!(out.contains("Entry 2: signature 1 by first to sign.\nEntry 3: signature 2 by second to sign.\n"), "{out}");
+    assert!(live.rt.devices("~zod").unwrap().is_empty(), "the device was left signed in");
+    // An agent that is not there: following throws, the example fails, and still signs out.
+    let mut command = Command::new("node");
+    command.args([os("examples/follow.ts"), os(&live.url()), os("zod"), os(&live.code()), os("nobody"), os("1")]).current_dir(clients());
+    let ran = bounded(command, Duration::from_secs(180)).unwrap();
+    assert!(ran.status.is_some_and(|status| !status.success()), "{}\n{}", ran.out, ran.err);
+    assert!(ran.err.contains("not-found"), "{}", ran.err);
+    assert!(live.rt.devices("~zod").unwrap().is_empty(), "the device was left signed in");
+    // A book whose checkpoint's state its module could not write as JSON: the example prints why.
+    let dir = TempDir::new("follow-example-checkpoint");
+    let rt = Arc::new(Runtime::open(&dir.0, Config { durability: Durability::Normal, checkpoint_min_bytes: 500, ..Config::default() }).unwrap());
+    let kernel = rt.add_module(&wasm("kernel")).unwrap();
+    rt.create_ship("~zod", &kernel).unwrap();
+    let book = rt.add_module(&wasm("guestbook")).unwrap();
+    rt.install("~zod", "book", &book, &guestbook_manifest()).unwrap();
+    for n in 0..40 {
+        let body = format!(r#"{{"signature": {{"name": "visitor {n} with a name long enough to fill the log"}}}}"#);
+        assert!(matches!(rt.call_method("~zod", "book", "guestbook", "Sign", body.as_bytes(), Encoding::Json), Ok(Called::Reply(_))));
+    }
+    assert!(rt.log_checkpoint("~zod", "book", "guestbook").unwrap().is_some());
+    let why = ship_proto::Piece { is: Some(ship_proto::piece::Is::Why("its state is not a book".into())) };
+    let rendered = ship_proto::Rendered { entries: vec![], state: Some(why) }.encode_to_vec();
+    let module = rt.add_module(&canned(&CallReply { result: Some(call_reply::Result::Body(rendered)) }.encode_to_vec())).unwrap();
+    rt.install("~zod", "book", &module, &guestbook_manifest()).unwrap();
+    let server = Server::start(rt.clone(), ServerConfig::default()).unwrap();
+    let code = rt.new_signin_code("~zod", Duration::from_secs(600)).unwrap();
+    let mut command = Command::new("node");
+    command.args([os("examples/follow.ts"), os(&format!("http://{}", server.addr())), os("zod"), os(&code), os("book"), os("1")]).current_dir(clients());
+    let ran = bounded(command, Duration::from_secs(180)).unwrap();
+    // It prints the checkpoint's why, and then ends with the error the entries after it meet (this
+    // module renders no entry).
+    assert!(ran.out.contains("could not be written as JSON: its state is not a book"), "{}\n{}", ran.out, ran.err);
+    assert!(rt.devices("~zod").unwrap().is_empty(), "the device was left signed in");
 }

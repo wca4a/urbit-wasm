@@ -1,8 +1,11 @@
 // The runtime half of a client for a ship: signing in, calling an agent's methods through the
-// JSON door (POST /agents/<agent>/api/<interface>/<method>), and telling apart what can come
-// back. Hand-written, with no dependencies: it needs `fetch`, `URL`, `TextEncoder` and
-// `TextDecoder`, and the files ship-client-gen writes take a `Ship` from here; the generator
-// writes this file beside them.
+// JSON door (POST /agents/<agent>/api/<interface>/<method>), reading and following a described
+// interface's log in JSON (GET /agents/<agent>/api/<interface>/log/...), asking an agent on
+// another ship a question in JSON (POST /ask/<ship>/<agent>/api/<interface>/<method>), and
+// telling apart what can come back. Hand-written, with no dependencies: it needs `fetch`, `URL`,
+// `TextEncoder`, `TextDecoder`, `setTimeout` and `clearTimeout`, and `performance.now` where there
+// is one (else `Date.now`); the files ship-client-gen writes take a `Ship` from here; the
+// generator writes this file beside them.
 //
 // A call ends in one of three ways: the reply; a `ShipFault`, when the agent said no; or a
 // `ShipError`, for everything else. A command from a device is not exactly-once: if its answer
@@ -14,6 +17,9 @@
 // address. Every `ShipError` and `ShipFault` the client hands back is made in one place
 // (`shipError`, `shipFault`), which writes the token as `[token]`, and while signing in a code
 // of 8 characters or more as `[code]`, wherever either turns up.
+//
+// Following a log is the one place the client asks again by itself, because reading is safe to
+// repeat. A question to another ship is never sent again by the client.
 
 /** What went wrong, for a `ShipError`. */
 export type ShipErrorKind =
@@ -25,7 +31,10 @@ export type ShipErrorKind =
   | "agent-broke"
   | "failed"
   | "no-answer"
-  | "aborted";
+  | "aborted"
+  | "not-supported"
+  | "unreachable"
+  | "timed-out";
 
 /** The `fetch` to use, when it is not the global one. */
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
@@ -35,7 +44,7 @@ export interface CallOptions {
   readonly signal?: AbortSignal;
 }
 
-/** The agent said no: a question's fault, or the fault a command was refused with (nothing it did was kept). Only a call makes one. */
+/** The agent said no: a question's fault, or the fault a command was refused with (nothing it did was kept). A local method call or a question to another ship can throw `ShipFault` when the agent refuses it. */
 export class ShipFault extends Error {
   /** The fault's code, such as "no-name" or "ship.not-understood". */
   readonly code: string;
@@ -85,6 +94,9 @@ const WORDS: { readonly [kind in ShipErrorKind]: string } = {
   failed: "the request failed",
   "no-answer": "nothing came back, so treat a command as one that may have run",
   aborted: "the call was abandoned, so a command may or may not have run",
+  "not-supported": "The requested operation is unsupported.",
+  unreachable: "the other ship could not be reached",
+  "timed-out": "no answer came from the other ship in time",
 };
 
 /** What a `no-answer` says, before what `fetch` said. */
@@ -180,6 +192,70 @@ export interface SignedIn {
 /** Whether a token is one a ship gives: at least 32 characters of printable ASCII with no spaces (a ship's is 64 hexadecimal digits). */
 const TOKEN = /^[\x21-\x7e]{32,}$/;
 
+/** What reading a log's entries takes. `after` is an entry's number, a decimal string or a bigint (0, before the first, by default); `maxBytes` and `waitSeconds` are whole numbers. There is no time limit of the client's own beyond the wait: pass a signal to give up. */
+export interface LogOptions {
+  readonly after?: string | bigint;
+  readonly maxBytes?: number;
+  readonly waitSeconds?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** What following a log takes: where to start (`after`, as for `LogOptions`), how long each ask waits on the ship (`waitSeconds`, 25 by default, under the ship's 30), and a signal that ends it. */
+export interface FollowOptions {
+  readonly after?: string | bigint;
+  readonly waitSeconds?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** What a question to another ship may be given beside its input: how long, in whole seconds, it is given (the ship's 10 by default), and a signal that abandons it. */
+export interface AskOptions {
+  readonly withinSeconds?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** One entry of a log: its value, rendered by the agent, or the bytes as stored, in base64, and why the agent could not render them. `seq` is the entry's number, a decimal string. */
+export type LogEntry = { readonly seq: string; readonly value: unknown } | { readonly seq: string; readonly undecoded: string; readonly why: string };
+
+/** Entries of a log, numbered on from where they were asked for with no gap, and the head (`hash` in base64; `seq` "0" for a log with none). The ship samples the head after selecting the entries and before rendering them. More entries can arrive before the response. */
+export interface LogPage {
+  readonly entries: readonly LogEntry[];
+  readonly head: { readonly seq: string; readonly hash: string };
+}
+
+/** The entries asked for are gone: the log now starts after entry `trimmed`. */
+export interface Trimmed {
+  readonly trimmed: string;
+}
+
+/** A checkpoint: the state as of entry `seq`, rendered by the agent, or the bytes as stored, in base64, and why the agent could not render them. */
+export type LogCheckpoint = { readonly seq: string; readonly state: unknown } | { readonly seq: string; readonly undecoded: string; readonly why: string };
+
+/** What following a log gives: entries, or the checkpoint to carry on from when the entries asked for were gone. */
+export type LogStep = LogPage | { readonly checkpoint: LogCheckpoint };
+
+/** Another ship, as `ship.at(otherShip)` gives it: questions to its agents go out as this ship's owner. */
+export interface OtherShip {
+  /**
+   * Ask a question of a described interface of an agent on the other ship, with `body` as its
+   * input: one POST, JSON both ways, never sent again by the client. Resolves to the reply as
+   * JSON; rejects with a `ShipFault` when the agent there said no, and with a `ShipError` for
+   * everything else, sorted by the outcome the ship names (`unreachable` and `timed-out` among
+   * them). The other ship's agent reads the
+   * JSON itself, and refuses a command reached this way without running it.
+   */
+  ask(agent: string, iface: string, method: string, body: unknown, options?: AskOptions): Promise<unknown>;
+}
+
+/** How long following waits on the ship for each ask by default, under the ship's 30 seconds. */
+const FOLLOW_WAIT_SECONDS = 25;
+
+/** The longest following waits between tries by itself, and its first wait. */
+const FOLLOW_PAUSE_MOST = 30;
+const FOLLOW_PAUSE_FIRST = 1;
+
+/** The largest entry number there is: a 64-bit unsigned integer. */
+const MOST_SEQ = (1n << 64n) - 1n;
+
 /** A ship signed in to: calls to its agents' methods go out as its owner. */
 export class Ship {
   readonly url: string;
@@ -221,7 +297,210 @@ export class Ship {
     const text = jsonOf(body, secrets);
     const headers = { "Content-Type": "application/json", Authorization: `Bearer ${this.#token}` };
     const answer = await exchange(this.#fetch, url, { method: "POST", headers, body: text }, signal, secrets);
-    return replyOf(answer, secrets);
+    return replyOf(answer, secrets, "call");
+  }
+
+  /**
+   * A described interface's log in JSON: the entries after `after`, as many as `maxBytes` of
+   * them take on the ship (256 KiB by default, at most 1 MiB, always at least one when there is
+   * one), waiting up to `waitSeconds` for there to be some. One GET. The ship may give a prefix
+   * of those, when rendering them takes longer or comes to more JSON than it allows; the head
+   * then shows there is more. Resolves to the entries and the head, the entries checked to be
+   * numbered on from `after` with no gap; or to
+   * `{ trimmed }`, a value and not an error, when the entries asked for are gone (read
+   * `logCheckpoint` and carry on from its `seq`). Rejects with a `ShipError` for everything else
+   * (`not-supported` for an agent whose module was built before it could render its log). The
+   * client never sends it again by itself.
+   */
+  async logEntries(agent: string, iface: string, options?: LogOptions): Promise<LogPage | Trimmed> {
+    return (await this.#logEntries(agent, iface, options)).value;
+  }
+
+  /** `logEntries`, with the status and `Retry-After` of the answer it was made from. */
+  async #logEntries(agent: string, iface: string, options: LogOptions | undefined): Promise<Answered<LogPage | Trimmed>> {
+    const secrets = { token: this.#token };
+    const { after, maxBytes, waitSeconds, signal } = readOptions(options, secrets, (given: LogOptions) => ({ after: given.after, maxBytes: given.maxBytes, waitSeconds: given.waitSeconds, signal: given.signal }));
+    const from = seqOf(after, secrets);
+    let url = `${this.#root}/agents/${part(agent, secrets)}/api/${part(iface, secrets)}/log/entries?after=${from}`;
+    if (maxBytes !== undefined) url += `&max_bytes=${wholeOf(maxBytes, "maxBytes", 0, secrets)}`;
+    if (waitSeconds !== undefined) url += `&wait=${wholeOf(waitSeconds, "waitSeconds", 0, secrets)}`;
+    const answer = await exchange(this.#fetch, url, { method: "GET", headers: { Authorization: `Bearer ${this.#token}` } }, signal, secrets);
+    if (answer.status === 410 && isJson(answer.contentType)) {
+      const gone = objectOf(parseJson(answer.bytes));
+      // A trim, and nothing that says otherwise: what is handed out is made here, from the one
+      // field checked.
+      const base = gone?.base;
+      if (gone === undefined || typeof base !== "string" || !isSeq(base) || NOT_IN_A_TRIM.some((field) => Object.hasOwn(gone, field))) {
+        throw shipError("failed", answer.status, "the ship's answer is not what was asked for: a trimmed log without where it starts, or with more", secrets, answer.retryAfterSeconds);
+      }
+      return answered({ trimmed: base }, answer);
+    }
+    if (answer.status !== 200) {
+      throw logFailure(answer, secrets);
+    }
+    const page = pageOf(isJson(answer.contentType) ? parseJson(answer.bytes) : NOT_JSON, from);
+    if (typeof page === "string") {
+      throw shipError("failed", answer.status, `the ship's answer is not what was asked for: ${page}`, secrets, answer.retryAfterSeconds);
+    }
+    return answered(page, answer);
+  }
+
+  /**
+   * A described interface's log's newest checkpoint: the state as of entry `seq`, rendered by the
+   * agent, or undefined when the log has none (the ship answers that with the JSON value null).
+   * One GET; rejects with a `ShipError` for everything else, a 404 among it (`not-found`).
+   */
+  async logCheckpoint(agent: string, iface: string, options?: CallOptions): Promise<LogCheckpoint | undefined> {
+    return (await this.#logCheckpoint(agent, iface, options)).value;
+  }
+
+  /** `logCheckpoint`, with the status and `Retry-After` of the answer it was made from. */
+  async #logCheckpoint(agent: string, iface: string, options: CallOptions | undefined): Promise<Answered<LogCheckpoint | undefined>> {
+    const secrets = { token: this.#token };
+    const { signal } = readOptions(options, secrets, (given: CallOptions) => ({ signal: given.signal }));
+    const url = `${this.#root}/agents/${part(agent, secrets)}/api/${part(iface, secrets)}/log/checkpoint`;
+    const answer = await exchange(this.#fetch, url, { method: "GET", headers: { Authorization: `Bearer ${this.#token}` } }, signal, secrets);
+    if (answer.status !== 200) {
+      throw logFailure(answer, secrets);
+    }
+    const checkpoint = isJson(answer.contentType) ? parseJson(answer.bytes) : NOT_JSON;
+    // The ship answers a log with no checkpoint with the JSON value null.
+    if (checkpoint === null) {
+      return answered(undefined, answer);
+    }
+    const made = pieceOf(checkpoint, "state", NOT_IN_A_CHECKPOINT);
+    if (made === undefined) {
+      throw shipError("failed", answer.status, "the ship's answer is not what was asked for: not a checkpoint", secrets, answer.retryAfterSeconds);
+    }
+    return answered(made as LogCheckpoint, answer);
+  }
+
+  /**
+   * Follow a described interface's log: every entry after `after`, as it comes, one step for each
+   * answer that holds entries, and `{ checkpoint }` when the entries asked for are gone (replace
+   * what you hold with its state, and it carries on from its `seq`). It asks again by itself,
+   * since reading is safe to repeat: after each step for what comes after the last entry it gave
+   * out, waiting up to `waitSeconds` (25 by default) on the ship; after no answer, or the log
+   * route's own 503, it waits 1 second, doubling to 30, or what Retry-After says, and asks again.
+   * After an empty answer that came back in less than a second it waits out the rest of a second
+   * before asking again, doubling that, to at most 30 seconds, while such answers keep coming. It
+   * never gives an entry twice and never skips one: a trim that does not reach past where it
+   * asked from, and a head or checkpoint behind one it has seen, are `failed`, with the answer's
+   * status and `Retry-After`. For a head, the log went back to an earlier state. For a checkpoint:
+   * the reported checkpoint precedes a head this follower already saw. This can happen after
+   * compaction or after restoring a copy. Start again from a fresh checkpoint. It ends
+   * without error when its signal aborts, looked at after every wait and before every step, and
+   * throws anything else (`not-signed-in`, `not-found`, ...).
+   */
+  async *logFollow(agent: string, iface: string, options?: FollowOptions): AsyncGenerator<LogStep, void, undefined> {
+    const secrets = { token: this.#token };
+    const { after, waitSeconds, signal } = readOptions(options, secrets, (given: FollowOptions) => ({ after: given.after, waitSeconds: given.waitSeconds, signal: given.signal }));
+    let from = seqOf(after, secrets);
+    const wait = waitSeconds === undefined ? FOLLOW_WAIT_SECONDS : wholeOf(waitSeconds, "waitSeconds", 0, secrets);
+    let pause = FOLLOW_PAUSE_FIRST;
+    // The least time between two asks while answers come back empty and early, doubling while they
+    // keep doing so.
+    let floor = FOLLOW_PAUSE_FIRST;
+    // The furthest the log has been seen to reach by this iterator (a head, or a checkpoint): a
+    // later answer short of it means the log went back to an earlier state. A caller may start
+    // ahead of the log; only what was seen counts.
+    let seen: bigint | undefined;
+    // Each made from the answer that arrived, with its status and Retry-After.
+    const restored = (got: Answered<unknown>): ShipError =>
+      shipError("failed", got.status, "the log went back to an earlier state (the ship was restored from a copy), so what was followed no longer holds: start again from nothing", secrets, got.retryAfterSeconds);
+    const precedes = (got: Answered<unknown>): ShipError =>
+      shipError("failed", got.status, "The reported checkpoint precedes a head this follower already saw. This can happen after compaction or after restoring a copy. Start again from a fresh checkpoint.", secrets, got.retryAfterSeconds);
+    // Each ask, again after a pause for as long as it meets no answer or the log route's own 503;
+    // `undefined` once the signal has aborted.
+    const patiently = async <T>(ask: () => Promise<T>): Promise<T | undefined> => {
+      for (;;) {
+        if (signal?.aborted) return undefined;
+        try {
+          const got = await ask();
+          if (signal?.aborted) return undefined;
+          pause = FOLLOW_PAUSE_FIRST;
+          return got;
+        } catch (error) {
+          if (signal?.aborted) return undefined;
+          if (!(error instanceof ShipError) || (error.kind !== "no-answer" && !ASK_AGAIN.has(error))) throw error;
+          await sleep(error.retryAfterSeconds ?? pause, signal);
+          if (error.retryAfterSeconds === undefined) pause = Math.min(pause * 2, FOLLOW_PAUSE_MOST);
+        }
+      }
+    };
+    for (;;) {
+      const asked = from;
+      // Each entries GET is timed separately with `performance.now()` where available. Otherwise
+      // the client uses `Date.now()` and treats a negative elapsed time as zero. A wait before a
+      // retry is never counted as the next GET's time.
+      let began = 0;
+      const answer = await patiently(() => {
+        began = now();
+        return this.#logEntries(agent, iface, { after: asked, waitSeconds: wait, ...(signal === undefined ? {} : { signal }) });
+      });
+      if (answer === undefined || signal?.aborted) return;
+      const got = answer.value;
+      if ("trimmed" in got) {
+        const base = BigInt(got.trimmed);
+        if (base <= asked) {
+          throw shipError("failed", answer.status, "the ship says entries are gone up to one this follower had not reached", secrets, answer.retryAfterSeconds);
+        }
+        const kept = await patiently(() => this.#logCheckpoint(agent, iface, signal === undefined ? {} : { signal }));
+        if (kept === undefined || signal?.aborted) return;
+        const checkpoint = kept.value;
+        if (checkpoint === undefined) {
+          throw shipError("failed", kept.status, "the entries asked for are gone and the log has no checkpoint to carry on from", secrets, kept.retryAfterSeconds);
+        }
+        const seq = BigInt(checkpoint.seq);
+        if (seen !== undefined && seq < seen) throw precedes(kept);
+        if (seq < base || seq <= from) {
+          throw shipError("failed", kept.status, "the ship's checkpoint does not reach where its entries now start", secrets, kept.retryAfterSeconds);
+        }
+        seen = seen === undefined || seq > seen ? seq : seen;
+        from = seq;
+        floor = FOLLOW_PAUSE_FIRST;
+        if (signal?.aborted) return;
+        yield { checkpoint };
+        continue;
+      }
+      const head = BigInt(got.head.seq);
+      if (seen !== undefined && head < seen) throw restored(answer);
+      seen = seen === undefined || head > seen ? head : seen;
+      const last = got.entries[got.entries.length - 1];
+      if (last === undefined) {
+        // Empty, and back in less than a second: the ship did not wait (its waiting places are
+        // full, or no wait was asked), so the rest of the floor is waited here before asking again.
+        const took = Math.max(0, now() - began) / 1000;
+        if (took < FOLLOW_PAUSE_FIRST) {
+          await sleep(floor - took, signal);
+          if (signal?.aborted) return;
+          floor = Math.min(floor * 2, FOLLOW_PAUSE_MOST);
+        } else {
+          floor = FOLLOW_PAUSE_FIRST;
+        }
+        continue;
+      }
+      floor = FOLLOW_PAUSE_FIRST;
+      from = BigInt(last.seq);
+      if (signal?.aborted) return;
+      yield got;
+    }
+  }
+
+  /** Another ship, to ask questions of its agents as this ship's owner. Nothing is checked or sent until a question is asked. */
+  at(other: string): OtherShip {
+    return { ask: (agent, iface, method, body, options) => this.#ask(other, agent, iface, method, body, options) };
+  }
+
+  async #ask(other: string, agent: string, iface: string, method: string, body: unknown, options: AskOptions | undefined): Promise<unknown> {
+    const secrets = { token: this.#token };
+    const { withinSeconds, signal } = readOptions(options, secrets, (given: AskOptions) => ({ withinSeconds: given.withinSeconds, signal: given.signal }));
+    let url = `${this.#root}/ask/${part(other, secrets)}/${part(agent, secrets)}/api/${part(iface, secrets)}/${part(method, secrets)}`;
+    if (withinSeconds !== undefined) url += `?within=${wholeOf(withinSeconds, "withinSeconds", 1, secrets)}`;
+    const text = jsonOf(body, secrets);
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${this.#token}` };
+    const answer = await exchange(this.#fetch, url, { method: "POST", headers, body: text }, signal, secrets, true);
+    return replyOf(answer, secrets, "ask");
   }
 
   /** Sign this device out: its token stops working. Rejects as a call does (never with a `ShipFault`) when the ship does not say it is done. */
@@ -231,7 +510,7 @@ export class Ship {
     const headers = { Authorization: `Bearer ${this.#token}` };
     const answer = await exchange(this.#fetch, `${this.#root}/signout`, { method: "POST", headers }, signal, secrets);
     if (answer.status !== 204) {
-      throw failureOf(answer, secrets, false);
+      throw failureOf(answer, secrets, "signin");
     }
   }
 }
@@ -256,7 +535,7 @@ export async function signIn(options: SignInOptions): Promise<SignedIn> {
   const body = encodeSignInRequest(code, label);
   const answer = await exchange(fetcher, `${root}/signin`, { method: "POST", headers: { "Content-Type": "application/x-protobuf" }, body }, signal, secrets);
   if (answer.status !== 200) {
-    throw failureOf(answer, secrets, false);
+    throw failureOf(answer, secrets, "signin");
   }
   const token = decodeToken(answer.bytes);
   if (token === undefined || !TOKEN.test(token)) {
@@ -364,11 +643,183 @@ function jsonOf(body: unknown, secrets: Secrets): string {
   return text;
 }
 
+/**
+ * The options given, each read once through `pick`, before anything is sent. Options that cannot
+ * be read (a property that throws) are a `ShipError`, as everything the client rejects with is.
+ */
+function readOptions<O extends object, T>(options: O | undefined, secrets: Secrets, pick: (given: O) => T): Partial<T> {
+  if (options === undefined) {
+    return {};
+  }
+  try {
+    return pick(options);
+  } catch (error) {
+    throw shipError("failed", 0, `the options could not be read (${said(error)}), so nothing was sent`, secrets);
+  }
+}
+
+/** Whether text is an entry's number as the ship writes it: decimal digits, a 64-bit unsigned integer. */
+function isSeq(text: string): boolean {
+  return /^(0|[1-9][0-9]{0,19})$/.test(text) && BigInt(text) <= MOST_SEQ;
+}
+
+/** An entry's number from a decimal string or a bigint (0 when none is given), refused before anything is sent when it is not one. */
+function seqOf(given: unknown, secrets: Secrets): bigint {
+  if (given === undefined) return 0n;
+  if (typeof given === "bigint" && given >= 0n && given <= MOST_SEQ) return given;
+  if (typeof given === "string" && isSeq(given)) return BigInt(given);
+  throw shipError("failed", 0, `after is an entry's number: a decimal string or a bigint from 0 to ${MOST_SEQ}, so nothing was sent`, secrets);
+}
+
+/** A whole number of at least `least`, refused before anything is sent when it is not one. */
+function wholeOf(given: unknown, name: string, least: number, secrets: Secrets): number {
+  if (typeof given === "number" && Number.isSafeInteger(given) && given >= least) return given;
+  throw shipError("failed", 0, `${name} is a whole number of at least ${least}, so nothing was sent`, secrets);
+}
+
+/** Wait `seconds`, or until `signal` aborts, whichever is first. Never longer than a timer can be set for. */
+function sleep(seconds: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    // A signal that is not a platform AbortSignal (one without its listeners) is looked at only
+    // when the wait ends: nothing about it may throw out of here.
+    const done = (): void => {
+      clearTimeout(timer);
+      try {
+        signal?.removeEventListener("abort", done);
+      } catch {
+        // Nothing more is wanted of it.
+      }
+      resolve();
+    };
+    const timer = setTimeout(done, Math.min(seconds * 1000, 2 ** 31 - 1));
+    try {
+      signal?.addEventListener("abort", done, { once: true });
+    } catch {
+      // As above.
+    }
+  });
+}
+
+/** The time in milliseconds for timing each entries GET: `performance.now()` where available, otherwise `Date.now()` (the caller treats a negative elapsed time as zero). */
+function now(): number {
+  try {
+    const clock: unknown = (globalThis as { performance?: unknown }).performance;
+    if (typeof clock === "object" && clock !== null && typeof (clock as { now?: unknown }).now === "function") {
+      const at: unknown = (clock as { now: () => unknown }).now();
+      if (typeof at === "number" && Number.isFinite(at)) return at;
+    }
+  } catch {
+    // As if there were none.
+  }
+  return Date.now();
+}
+
+/** A value made from an answer, with that answer's status and `Retry-After`, for an error about it later. */
+interface Answered<T> {
+  readonly value: T;
+  readonly status: number;
+  readonly retryAfterSeconds: number | undefined;
+}
+
+function answered<T>(value: T, answer: Answer): Answered<T> {
+  return { value, status: answer.status, retryAfterSeconds: answer.retryAfterSeconds };
+}
+
+/** A plain object parsed from JSON (not an array), or undefined. */
+function objectOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+/**
+ * The errors following may ask again after: each made from a log route's own 503 answer, marked
+ * where it is made. (A refused redirect, or anything else sorted as `failed`, is never in it.)
+ */
+const ASK_AGAIN: WeakSet<ShipError> = new WeakSet();
+
+/** What a log route's answer that is not the answer stands for; a 503 of its own is marked as one following may ask again after. */
+function logFailure(answer: Answer, secrets: Secrets): ShipFault | ShipError {
+  const failure = failureOf(answer, secrets, "log");
+  if (answer.status === 503 && failure instanceof ShipError) {
+    ASK_AGAIN.add(failure);
+  }
+  return failure;
+}
+
+/**
+ * An entry or a checkpoint as the ship writes it, made afresh from the fields checked: a `seq`,
+ * and the agent's `named` value, or the bytes as stored (`undecoded`) and `why`, and nothing of
+ * the other; `undefined` when it is not one, or holds any of `contradicting`.
+ */
+function pieceOf(value: unknown, named: string, contradicting: readonly string[] = []): Record<string, unknown> | undefined {
+  const piece = objectOf(value);
+  if (piece === undefined || typeof piece.seq !== "string" || !isSeq(piece.seq)) return undefined;
+  if (contradicting.some((field) => Object.hasOwn(piece, field))) return undefined;
+  const rendered = Object.hasOwn(piece, named);
+  const undecoded = Object.hasOwn(piece, "undecoded") || Object.hasOwn(piece, "why");
+  if (rendered) {
+    return undecoded ? undefined : { seq: piece.seq, [named]: piece[named] };
+  }
+  return typeof piece.undecoded === "string" && isBase64(piece.undecoded) && typeof piece.why === "string" ? { seq: piece.seq, undecoded: piece.undecoded, why: piece.why } : undefined;
+}
+
+/**
+ * Whether text is base64 as the ship writes it (the standard alphabet, padded, and the bits past
+ * the last byte zero), looked at and not decoded: whatever it accepts, `base64ToBytes` decodes.
+ */
+function isBase64(text: string): boolean {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) return false;
+  // One byte in the last quantum leaves four bits of its second character unused; two bytes
+  // leave two bits of its third.
+  if (text.endsWith("==")) return (ALPHABET.indexOf(text.charAt(text.length - 3)) & 0x0f) === 0;
+  if (text.endsWith("=")) return (ALPHABET.indexOf(text.charAt(text.length - 2)) & 0x03) === 0;
+  return true;
+}
+
+// The four forms a log route writes, on the wire: a page `{ entries, head }`, a trim `{ base }`,
+// a checkpoint `{ seq, state }` or `{ seq, undecoded, why }`, and an entry `{ seq, value }` or
+// `{ seq, undecoded, why }`. Each refuses every top-level field that belongs only to another
+// form. Pages and checkpoints also reject `trimmed` and `checkpoint`. Trims also reject
+// `checkpoint`. What is inside `state` and `value` is the application's, and passes as parsed.
+const NOT_IN_A_PAGE: readonly string[] = ["base", "seq", "state", "value", "undecoded", "why", "trimmed", "checkpoint"];
+const NOT_IN_A_TRIM: readonly string[] = ["entries", "head", "seq", "state", "value", "undecoded", "why", "checkpoint"];
+const NOT_IN_A_CHECKPOINT: readonly string[] = ["entries", "head", "base", "value", "trimmed", "checkpoint"];
+const NOT_IN_AN_ENTRY: readonly string[] = ["entries", "head", "base", "state"];
+
+/**
+ * An answer of entries asked for after `from`, made afresh from the fields checked: entries
+ * numbered on from `from` with no gap, each an entry, a head no older than they are, and nothing
+ * that says it is something else (`trimmed`, `checkpoint`). Otherwise what is wrong with it.
+ */
+function pageOf(value: unknown, from: bigint): LogPage | string {
+  const page = objectOf(value);
+  if (page === undefined || !Array.isArray(page.entries)) return "no entries";
+  if (NOT_IN_A_PAGE.some((field) => Object.hasOwn(page, field))) return "entries that also say they are something else";
+  const head = objectOf(page.head);
+  if (head === undefined || typeof head.seq !== "string" || !isSeq(head.seq) || typeof head.hash !== "string" || !isBase64(head.hash)) return "no head";
+  const entries: LogEntry[] = [];
+  let expected = from + 1n;
+  for (const entry of page.entries as unknown[]) {
+    const made = pieceOf(entry, "value", NOT_IN_AN_ENTRY);
+    if (made === undefined) return "an entry that is not one";
+    if (BigInt(made.seq as string) !== expected) return "entries that are not numbered on from where they were asked for";
+    entries.push(made as LogEntry);
+    expected += 1n;
+  }
+  if (entries.length > 0 && BigInt(head.seq) < expected - 1n) return "a head older than its entries";
+  return { entries, head: { seq: head.seq, hash: head.hash } };
+}
+
 /** An answer, read whole. A redirect never is one: it is refused as soon as its headers are read. */
 interface Answer {
   readonly status: number;
   readonly contentType: string;
   readonly retryAfterSeconds: number | undefined;
+  /** What the answer's Ship-Outcome header named, if it had one (the JSON question route's). */
+  readonly outcome: string | undefined;
   readonly bytes: Uint8Array;
 }
 
@@ -418,7 +869,7 @@ const REDIRECT_REFUSED = "the server answered with a redirect, which the client 
  * an answer that could not be read, a `no-answer` (or `aborted`), never an exception of its own.
  * A body that fails once the headers came keeps the `Retry-After` they gave.
  */
-async function exchange(fetcher: FetchLike, url: string, init: RequestInit, signal: AbortSignal | undefined, secrets: Secrets): Promise<Answer> {
+async function exchange(fetcher: FetchLike, url: string, init: RequestInit, signal: AbortSignal | undefined, secrets: Secrets, readOutcome = false): Promise<Answer> {
   if (signal?.aborted) {
     throw shipError("aborted", 0, "abandoned before it was sent", secrets);
   }
@@ -432,18 +883,21 @@ async function exchange(fetcher: FetchLike, url: string, init: RequestInit, sign
   } catch (error) {
     throw lost(error);
   }
-  let head: { status: number; type: string; contentType: string; retryAfterSeconds: number | undefined; followed: boolean };
+  let head: { status: number; type: string; contentType: string; retryAfterSeconds: number | undefined; outcome: string | undefined; followed: boolean };
   try {
     const status: unknown = response.status;
     const type: unknown = response.type;
     const contentType: unknown = response.headers.get("Content-Type");
     const retry: unknown = response.headers.get("Retry-After");
+    // Read only for a question to another ship: nothing else has ever read it.
+    const named: unknown = readOutcome ? response.headers.get("Ship-Outcome") : undefined;
     const where: unknown = response.url;
     head = {
       status: typeof status === "number" ? status : 0,
       type: typeof type === "string" ? type : "",
       contentType: typeof contentType === "string" ? contentType : "",
       retryAfterSeconds: retryAfter(typeof retry === "string" ? retry : null),
+      outcome: typeof named === "string" ? named.trim() : undefined,
       // Where a platform follows redirects by itself, the answer may be from another address.
       followed: response.redirected === true || (typeof where === "string" && where !== "" && where !== new URL(url).href),
     };
@@ -469,6 +923,7 @@ async function exchange(fetcher: FetchLike, url: string, init: RequestInit, sign
     status: head.status,
     contentType: head.contentType,
     retryAfterSeconds: head.retryAfterSeconds,
+    outcome: head.outcome,
     bytes,
   };
 }
@@ -488,10 +943,12 @@ function parseJson(bytes: Uint8Array): unknown {
   }
 }
 
-/** The reply in a call's answer, or what the answer is instead, thrown. */
-function replyOf(answer: Answer, secrets: Secrets): unknown {
-  if (answer.status !== 200) {
-    throw failureOf(answer, secrets, true);
+/** The reply in a call's or a question's answer, or what the answer is instead, thrown. */
+function replyOf(answer: Answer, secrets: Secrets, route: "call" | "ask"): unknown {
+  // On a question to another ship, a word the client knows decides before the status, a 200
+  // included.
+  if (answer.status !== 200 || (route === "ask" && named(answer) !== undefined)) {
+    throw failureOf(answer, secrets, route);
   }
   const reply = isJson(answer.contentType) ? parseJson(answer.bytes) : NOT_JSON;
   if (reply === NOT_JSON) {
@@ -503,10 +960,48 @@ function replyOf(answer: Answer, secrets: Secrets): unknown {
 /** The statuses at which the door gives an agent's fault. */
 const FAULT_STATUSES: readonly number[] = [400, 404, 409, 422];
 
-/** What an answer that is not the reply stands for: the agent's fault (only for a call, `faults`), or a `ShipError`. */
-function failureOf(answer: Answer, secrets: Secrets, faults: boolean): ShipFault | ShipError {
+/** Where an answer came from, which decides what some statuses stand for. */
+type Route = "call" | "signin" | "log" | "ask";
+
+/**
+ * The kind each word of the JSON question route's Ship-Outcome header stands for. A word not
+ * here, or no header, is sorted by status as a call's answer is.
+ */
+const OUTCOMES: { readonly [word: string]: ShipErrorKind } = {
+  denied: "forbidden",
+  failed: "agent-broke",
+  limit: "too-large",
+  "not-understood": "not-supported",
+  busy: "failed",
+  unreachable: "unreachable",
+  "no-network": "failed",
+  "timed-out": "timed-out",
+  "too-large": "too-large",
+  "bad-request": "failed",
+  "too-many-waiting": "failed",
+  "bad-reply": "agent-broke",
+};
+
+/** The kind the word an answer's Ship-Outcome header names stands for, when it is one the client knows. */
+function named(answer: Answer): ShipErrorKind | undefined {
+  return answer.outcome !== undefined && Object.hasOwn(OUTCOMES, answer.outcome) ? OUTCOMES[answer.outcome] : undefined;
+}
+
+/**
+ * What an answer that is not the reply stands for: the agent's fault (only for a call or a
+ * question to another ship), or a `ShipError`. 501 is `not-supported` from a log's routes. A
+ * question to another ship's answer is sorted by the word its Ship-Outcome header names
+ * (`OUTCOMES`), and, with none or one not known, by status as a call's is.
+ */
+function failureOf(answer: Answer, secrets: Secrets, route: Route): ShipFault | ShipError {
   const { status, retryAfterSeconds } = answer;
-  if (faults && FAULT_STATUSES.includes(status) && isJson(answer.contentType)) {
+  // On a question to another ship, a word the client knows decides, before the body is looked at
+  // for a fault: a route's refusal is never taken for the agent's.
+  const word = route === "ask" ? named(answer) : undefined;
+  if (word !== undefined) {
+    return shipError(word, status, new TextDecoder("utf-8").decode(answer.bytes), secrets, retryAfterSeconds);
+  }
+  if ((route === "call" || route === "ask") && FAULT_STATUSES.includes(status) && isJson(answer.contentType)) {
     const fault = parseJson(answer.bytes);
     if (typeof fault === "object" && fault !== null) {
       const { code, message } = fault as { code?: unknown; message?: unknown };
@@ -522,6 +1017,7 @@ function failureOf(answer: Answer, secrets: Secrets, faults: boolean): ShipFault
     : status === 413 ? "too-large"
     : status === 429 ? "locked"
     : status === 502 ? "agent-broke"
+    : status === 501 && route === "log" ? "not-supported"
     : "failed";
   return shipError(kind, status, new TextDecoder("utf-8").decode(answer.bytes), secrets, retryAfterSeconds);
 }

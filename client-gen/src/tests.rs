@@ -210,15 +210,66 @@ fn well_known_types_are_written_as_the_sdk_writes_them() {
 }
 
 #[test]
-fn a_log_gives_its_entry_and_state_types_and_no_function() {
+fn a_log_gives_its_entry_and_state_types_and_its_functions_under_log() {
     let methods = vec![log("Things", ".demo.Req", ".demo.Rep")];
     let text = generated(&demo(vec![], methods));
     assert!(text.contains("export type DemoEntry = Rep;"), "{text}");
     assert!(text.contains("export type DemoState = Req;"), "{text}");
     assert!(!text.contains("things("), "{text}");
     assert!(text.contains("log: \"Things\","), "{text}");
+    // The log's functions, one call of the runtime half each, under `log` on the object the
+    // interface's function gives, which takes a log reader beside the caller.
+    assert!(text.contains("export function demo(ship: ShipCaller & ShipLogReader, agent: string = \"demo\") {"), "{text}");
+    for wanted in [
+        "    log: {\n",
+        "      entries(options?: ShipLogOptions): Promise<ShipLogPage<DemoEntry> | ShipTrimmed> {\n        return ship.logEntries(agent, \"demo\", options) as Promise<ShipLogPage<DemoEntry> | ShipTrimmed>;\n      },\n",
+        "      checkpoint(options?: CallOptions): Promise<ShipLogCheckpoint<DemoState> | undefined> {\n        return ship.logCheckpoint(agent, \"demo\", options) as Promise<ShipLogCheckpoint<DemoState> | undefined>;\n      },\n",
+        "      follow(options?: ShipFollowOptions): AsyncIterable<ShipLogStep<DemoEntry, DemoState>> {\n        return ship.logFollow(agent, \"demo\", options) as AsyncIterable<ShipLogStep<DemoEntry, DemoState>>;\n      },\n",
+    ] {
+        assert!(text.contains(wanted), "{wanted:?} not in {text}");
+    }
+    // A history has no checkpoint function.
     let history = generated(&demo(vec![], vec![log("Things", ".google.protobuf.Empty", ".demo.Rep")]));
     assert!(history.contains("export type DemoState = never;"), "{history}");
+    assert!(history.contains("      entries(") && history.contains("      follow(") && !history.contains("      checkpoint("), "{history}");
+    // Its docs say so, and send the reader to no checkpoint; a log with a state's do.
+    assert_eq!(history.matches("exposes no checkpoint function.").count(), 2, "{history}");
+    assert!(history.contains("A log maintained as a history from its creation has no checkpoint. Earlier trims and checkpoints can remain after an interface changes to a history."), "{history}");
+    assert!(!history.contains("read `checkpoint`"), "{history}");
+    assert!(text.contains("read `checkpoint` and carry on") && !text.contains("exposes no checkpoint function."), "{text}");
+    // With no log, no reader is asked for and there is no `log`.
+    let plain = generated(&demo(vec![], vec![]));
+    assert!(plain.contains("export function demo(ship: ShipCaller, agent: string = \"demo\") {") && !plain.contains("    log: {"), "{plain}");
+    // A method whose function would be `log`, beside a log, is refused; with no log it is a method.
+    assert_eq!(refused(&demo(vec![], vec![method("Log", ".demo.Req", ".demo.Rep"), log("Things", ".demo.Req", ".demo.Rep")])), "method Log of service demo.Demo makes the function \"log\", which is where the interface's log is read: rename it");
+    assert!(generated(&demo(vec![], vec![method("Log", ".demo.Req", ".demo.Rep")])).contains("    log(input: ReqInput, options?: CallOptions): Promise<Rep> {"));
+}
+
+#[test]
+fn an_interfaces_questions_for_another_ship_are_all_its_function_on_there_holds() {
+    let methods = vec![question("Look", ".demo.Req", ".demo.Rep"), question("Count", ".google.protobuf.Empty", ".demo.Rep"), question("Then", ".demo.Req", ".demo.Rep"), log("Things", ".demo.Req", ".demo.Rep")];
+    let text = generated(&demo(vec![], methods));
+    let at = text.find("export function demoOn(asker: ShipAsker, agent: string = \"demo\") {\n  return {\n").unwrap_or_else(|| panic!("{text}"));
+    let on = &text[at..at + text[at..].find("\n}\n").unwrap()];
+    assert!(on.contains("    look(input: ReqInput, options?: ShipAskOptions): Promise<Rep> {\n      return asker.ask(agent, \"demo\", \"Look\", input, options) as Promise<Rep>;\n    },\n"), "{on}");
+    assert!(on.contains("    count(options?: ShipAskOptions): Promise<Rep> {\n      return asker.ask(agent, \"demo\", \"Count\", {}, options) as Promise<Rep>;\n    },\n"), "{on}");
+    assert!(on.contains("    then_(input: ReqInput, options?: ShipAskOptions): Promise<Rep> {") && on.contains("Named `then_`, not `then`, since JavaScript calls a function named `then` by itself."), "{on}");
+    // No command, and no log: a command to another ship from a device does not type-check.
+    assert!(!on.contains("\"Do\"") && !on.contains("    do(") && !on.contains("log"), "{on}");
+    // An interface whose name would make another's function for its questions is refused.
+    let clash = bytes(vec![file("demo.proto", "demo", vec![message("Req", vec![])], vec![service("Demo", vec![method("Do", ".demo.Req", ".demo.Req")]), service("DemoOn", vec![method("Do", ".demo.Req", ".demo.Req")])])]);
+    assert_eq!(refused(&clash), "the questions of interface demo and interface demo-on both make the function demoOn: rename one");
+}
+
+#[test]
+fn the_names_the_log_and_asker_types_take_are_the_files_own() {
+    for own in ["ShipLogReader", "ShipAsker", "ShipLogOptions", "ShipFollowOptions", "ShipAskOptions", "ShipLogEntry", "ShipLogPage", "ShipTrimmed", "ShipLogCheckpoint", "ShipLogStep"] {
+        let description = demo(vec![message(own, vec![])], vec![method("Own", ".demo.Req", &format!(".demo.{own}"))]);
+        assert_eq!(refused(&description), format!("the generated {own} and message demo.{own} both make the TypeScript name {own}: rename one"));
+    }
+    // `AsyncIterable` is a global the file uses now: a message so named is written with a `_`.
+    let text = generated(&demo(vec![message("AsyncIterable", vec![])], vec![method("Own", ".demo.Req", ".demo.AsyncIterable")]));
+    assert!(text.contains("export interface AsyncIterable_ {") && text.contains("Promise<AsyncIterable_>"), "{text}");
 }
 
 #[test]
@@ -968,3 +1019,35 @@ fn the_dictionary_note_is_on_maps_and_struct_and_the_json_note_on_json_values() 
     assert_eq!(text.matches(EACH_OBJECT_NOTE).count(), 2, "{text}");
     assert_eq!(text.matches(JSON_OBJECT_NOTE).count(), 3 * 2 + 2, "{text}");
 }
+
+/// The least budget a description with a log and questions for another ship fits, found by
+/// halving, pinned: every charge for the text the generator writes for a log's functions and for
+/// another ship's questions counts toward it, so a charge left out moves it. (A change to what the
+/// generator writes or charges there moves it too, on purpose: then the number is set again.)
+#[test]
+fn the_text_for_logs_and_other_ships_is_charged_to_the_budget() {
+    let methods = vec![
+        question("Look", ".demo.Req", ".demo.Rep"),
+        question("Count", ".google.protobuf.Empty", ".demo.Rep"),
+        question("Then", ".demo.Req", ".demo.Rep"),
+        log("Things", ".demo.Req", ".demo.Rep"),
+    ];
+    let description = bytes(vec![
+        file("demo.proto", "demo", vec![message("Req", vec![field("name", 1, Type::String, None)]), message("Rep", vec![field("n", 1, Type::Uint64, None)])], vec![service("Demo", methods.clone()), service("Other", vec![log("History", ".google.protobuf.Empty", ".demo.Rep")])]),
+    ]);
+    let text = generate(&description, "demo").unwrap();
+    let (mut low, mut high) = (0usize, MOST_TEXT_BYTES);
+    while low + 1 < high {
+        let middle = (low + high) / 2;
+        if generate_within(&description, "demo", middle).is_ok() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    assert!(text.len() <= high, "{} > {high}", text.len());
+    eprintln!("the least budget: {high}; the text: {} bytes", text.len());
+    assert_eq!(high, PINNED_LEAST_BUDGET);
+}
+
+const PINNED_LEAST_BUDGET: usize = 53_791;

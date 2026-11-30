@@ -28,7 +28,7 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use ship_proto::call_reply::Result as Replied;
-pub use ship_proto::{Call, CallReply, Fault};
+pub use ship_proto::{Call, CallReply, Fault, Invocation};
 use ship_proto::{Message, NextReply, NextRequest};
 
 use crate::ask::{Answered, Outcome};
@@ -108,6 +108,10 @@ impl std::fmt::Display for CallError {
 /// JSON when the flag says so), the output in the same form, or a fault.
 pub type Dispatch = fn(&str, &[u8], bool) -> Result<Vec<u8>, Fault>;
 
+/// A served interface's `ship.render` entry (`Serve::render`): given the invocation the read
+/// export already read, and the call's body and flag, the rendered log or a fault.
+pub type Renderer = fn(&Invocation, &[u8], bool) -> Result<Vec<u8>, Fault>;
+
 /// One interface an agent serves, with `H` the type that implements its handlers. The code
 /// `ship-sdk-build` generates implements this for each served interface's `Interface` type;
 /// `typed_agent!` wires them into the module's exports.
@@ -116,8 +120,18 @@ pub trait Serve<H> {
     const INTERFACE: &'static str;
     /// Run a command method. `json` says the input is, and the output is wanted as, proto3 JSON.
     fn command(method: &str, body: &[u8], json: bool) -> Result<Vec<u8>, Fault>;
-    /// Run a question method, the same way.
+    /// Run a question method, the same way. It never renders the interface's log: `ship.render`
+    /// reaches it as any method the interface does not have.
     fn read(method: &str, body: &[u8], json: bool) -> Result<Vec<u8>, Fault>;
+    /// Render the interface's log as JSON for the owner (`RENDER`), given the invocation the read
+    /// export already read: generated for an interface with a log, answering anyone but the owner
+    /// itself exactly as an unknown method is answered; for any other interface, an unknown
+    /// method. `typed_agent!` dispatches `ship.render` here. A hand-wired read export can dispatch
+    /// it here with the invocation it already read.
+    fn render(invocation: &Invocation, body: &[u8], json: bool) -> Result<Vec<u8>, Fault> {
+        let _ = (invocation, body, json);
+        Err(__no_such_method(Self::INTERFACE, RENDER))
+    }
     /// The state behind the interface's log, encoded, for a checkpoint; `None` for a log that is
     /// a history kept whole, or no log.
     fn checkpoint() -> Option<Vec<u8>>;
@@ -219,6 +233,94 @@ pub fn __wrong_kind(interface: &str, method: &str, is: &str) -> Fault {
 #[doc(hidden)]
 pub fn __no_such_method(interface: &str, method: &str) -> Fault {
     fault(NO_SUCH_METHOD, &format!("{interface} has no method {method:?}"))
+}
+
+/// The method name the HTTP server's JSON routes for a log ask a typed agent's `read` export to
+/// answer, under the log's interface, as the owner: render each entry, and a checkpoint's state,
+/// as JSON. A proto method name cannot hold a `.`, so no method of an interface can be named so.
+pub const RENDER: &str = "ship.render";
+
+/// What the JSON code says of a value that decodes and cannot be written as JSON.
+const CANNOT_BE_WRITTEN: &str = "it decodes, and cannot be written as JSON";
+
+/// What a render says of a state handed to a log that is a history, which has none.
+pub const HISTORY_HAS_NO_STATE: &str = "this log is a history, and has no state";
+
+// Rendering is marked `#[inline]`, so that its code is made only in a module that uses it: every
+// other module built on the SDK (the kernel, an untyped agent) comes out byte for byte as before.
+#[inline]
+fn why(words: String) -> ship_proto::Piece {
+    ship_proto::Piece { is: Some(ship_proto::piece::Is::Why(words)) }
+}
+
+/// One entry of a log, or a checkpoint's state, as the bare encoded message the log holds,
+/// written as proto3 JSON by the same writer a typed reply uses (`serde_json`), or why not: the
+/// decoder's own words (as `Undecoded::why` has them) when it does not decode as `M`, or the JSON
+/// writer's when it decodes and cannot be written (an enum number the code does not know, say).
+/// Decode and JSON-writing errors produce a reason. A render call can also reach a runtime limit
+/// or trap.
+#[doc(hidden)]
+pub fn __piece<M: Message + Default + Serialize>(bytes: &[u8]) -> ship_proto::Piece {
+    match M::decode(bytes) {
+        Ok(value) => match serde_json::to_string(&value) {
+            Ok(json) => ship_proto::Piece { is: Some(ship_proto::piece::Is::Json(json)) },
+            Err(e) => why(format!("{CANNOT_BE_WRITTEN}: {e}")),
+        },
+        Err(e) => why(e.to_string()),
+    }
+}
+
+/// The `ship.render` method of a served interface with a log, as its generated `Serve::render`
+/// calls it: for the owner alone (`Invocation.source.owner`, from the invocation the read export
+/// read to dispatch the call: no second host call); anyone else is answered exactly as an unknown
+/// method is, so that nothing can be learnt or spent by asking. It reads no state and keeps
+/// nothing: a pure function of its input.
+#[doc(hidden)]
+#[inline]
+pub fn __render(interface: &str, invocation: &Invocation, body: &[u8], json: bool, entry: fn(&[u8]) -> ship_proto::Piece, state: Option<fn(&[u8]) -> ship_proto::Piece>) -> Result<Vec<u8>, Fault> {
+    if !invocation.source.as_ref().is_some_and(|source| source.owner) {
+        return Err(__no_such_method(interface, RENDER));
+    }
+    render(interface, body, json, entry, state)
+}
+
+/// `__render`'s work, so that it can be tested off a ship.
+#[inline]
+fn render(interface: &str, body: &[u8], json: bool, entry: fn(&[u8]) -> ship_proto::Piece, state: Option<fn(&[u8]) -> ship_proto::Piece>) -> Result<Vec<u8>, Fault> {
+    let _ = interface;
+    if json {
+        return Err(fault(NOT_UNDERSTOOD, &format!("the body of {RENDER} is a Render encoded as protobuf, never JSON")));
+    }
+    let asked = ship_proto::Render::decode(body).map_err(|e| fault(NOT_UNDERSTOOD, &format!("the body of {RENDER} does not decode as a Render: {e}")))?;
+    let entries = asked.entries.iter().map(|bytes| entry(bytes)).collect();
+    let state = asked.state.map(|bytes| match state {
+        Some(state) => state(&bytes),
+        None => why(HISTORY_HAS_NO_STATE.into()),
+    });
+    Ok(ship_proto::Rendered { entries, state }.encode_to_vec())
+}
+
+/// The `read` export of a typed agent, as `typed_agent!` wires it: `__read`, with `ship.render`
+/// going to the interface's own entry for it (`Serve::render`), handed the one invocation read
+/// here. (`__read` itself is kept as it was, so that nothing else built on the SDK changes.)
+#[doc(hidden)]
+#[inline]
+pub fn __read_by(payload: &[u8], served: &[(&'static str, (Dispatch, Renderer))]) -> Vec<u8> {
+    let invocation = crate::invocation();
+    let interface = invocation.interface.as_str();
+    let outcome = match served.iter().find(|(name, _)| *name == interface) {
+        None => Err(fault(NO_SUCH_INTERFACE, &format!("no interface {interface:?} is described by this agent"))),
+        Some((_, (read, render))) => match Call::decode(payload) {
+            Err(e) => Err(fault(NOT_UNDERSTOOD, &format!("the payload is not a call: {e}"))),
+            Ok(call) if call.method == RENDER => render(&invocation, &call.body, call.json),
+            Ok(call) => read(&call.method, &call.body, call.json),
+        },
+    };
+    let result = match outcome {
+        Ok(body) => Replied::Body(body),
+        Err(fault) => Replied::Fault(fault),
+    };
+    CallReply { result: Some(result) }.encode_to_vec()
 }
 
 /// The served interface a call came through, and its `Call`, or the fault that says why not.

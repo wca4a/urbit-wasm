@@ -1,8 +1,8 @@
 // Type checks of the generated client, run by the tests with the pinned TypeScript: what must
 // compile, and, on each line marked `@ts-expect-error`, what must not. A marked line that
 // compiles makes the check fail.
-import { Ship, type ShipErrorKind, type SignedIn } from "../ship.ts";
-import { guestbook, visits, type Signature, type Mood, type GuestbookEntry, type GuestbookState, type VisitsState, INTERFACES } from "../generated/guestbook.ts";
+import { Ship, type ShipErrorKind, type SignedIn, type OtherShip } from "../ship.ts";
+import { guestbook, guestbookOn, visits, visitsOn, type Signature, type Mood, type GuestbookEntry, type GuestbookState, type VisitsState, type VisitsEntry, type ShipLogEntry, type ShipCaller, INTERFACES } from "../generated/guestbook.ts";
 import { api, command, files, kit, type Everything, type EverythingInput, type Name } from "../generated/kit.ts";
 
 declare const ship: Ship;
@@ -10,6 +10,8 @@ declare const signedIn: SignedIn;
 const book = guestbook(ship);
 const visitsOf = visits(ship, "book");
 const kitOf = kit(ship);
+const other: OtherShip = ship.at("nec");
+const bookThere = guestbookOn(other, "book");
 
 export async function compiles(): Promise<void> {
   // 64-bit integers go in as a string or a bigint, and come out as a string.
@@ -50,7 +52,37 @@ export async function compiles(): Promise<void> {
   const fromBool: string | undefined = everything.byBool.true;
   const input: EverythingInput = { listsByName: { a: [1, "b", null] }, nullValue: null };
   const token: string = signedIn.token;
-  void [number, mood, age, email, from, tags, scores, at, flag, odd, entry, state, kinds, question, kind, rows, fromBool, input, token];
+  // A log in JSON: each entry its value or the bytes as stored and why; a trimmed log a value.
+  const page = await book.log.entries({ after: "3", maxBytes: 1024, waitSeconds: 10 });
+  if ("trimmed" in page) {
+    const base: string = page.trimmed;
+    void base;
+  } else {
+    const head: string = page.head.seq;
+    for (const one of page.entries) {
+      const at: string = one.seq;
+      const value: Signature | string = "value" in one ? one.value : one.undecoded;
+      void [head, at, value];
+    }
+  }
+  await book.log.entries({ after: 3n });
+  const checkpoint = await book.log.checkpoint();
+  const bookState: GuestbookState | string | undefined = checkpoint === undefined ? undefined : "state" in checkpoint ? checkpoint.state : checkpoint.why;
+  for await (const step of book.log.follow({ after: "0", signal: new AbortController().signal })) {
+    const entries: readonly ShipLogEntry<GuestbookEntry>[] | undefined = "entries" in step ? step.entries : undefined;
+    void entries;
+  }
+  for await (const step of visitsOf.log.follow()) {
+    const visited: readonly ShipLogEntry<VisitsEntry>[] | undefined = "entries" in step ? step.entries : undefined;
+    void visited;
+  }
+  // Questions to another ship's agent: the same inputs and replies as on this ship.
+  const there: Signature = await bookThere.get({ number: "1" }, { withinSeconds: 5 });
+  await bookThere.report({ withinSeconds: 1, signal: new AbortController().signal });
+  await visitsOn(other).count();
+  const asked: unknown = await other.ask("book", "guestbook", "Get", { number: "1" });
+  const errors: ShipErrorKind[] = ["not-supported", "unreachable", "timed-out"];
+  void [number, mood, age, email, from, tags, scores, at, flag, odd, entry, state, kinds, question, kind, rows, fromBool, input, token, bookState, there, asked, errors];
 }
 
 export async function doesNotCompile(): Promise<void> {
@@ -84,5 +116,25 @@ export async function doesNotCompile(): Promise<void> {
   await kitOf.wellKnown({ byBool: { yes: "x" } });
   // @ts-expect-error signIn gives the ship and its token, not the ship alone
   guestbook(signedIn);
+  // @ts-expect-error a command is not among the questions for another ship's agent
+  await bookThere.sign({ signature: { name: "a" } });
+  // @ts-expect-error nor is any other command
+  await guestbookOn(other).erase({ number: "1" });
+  // @ts-expect-error nor the log
+  void guestbookOn(other).log;
+  // @ts-expect-error a history has no checkpoint
+  await visitsOf.log.checkpoint();
+  // @ts-expect-error an entry's number goes in as a string or a bigint, never a number
+  await book.log.entries({ after: 3 });
+  // @ts-expect-error a log's functions need a reader, which a bare caller is not
+  guestbook({ call: async () => undefined } as ShipCaller);
+  // @ts-expect-error what another ship gives asks questions; it calls nothing on this ship
+  guestbook(other);
+  const oneEntry = {} as ShipLogEntry<GuestbookEntry>;
+  if ("value" in oneEntry) {
+    // @ts-expect-error an entry's value is the log's type
+    const notEntry: number = oneEntry.value;
+    void notEntry;
+  }
   void [wrong, age, state];
 }

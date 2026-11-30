@@ -821,6 +821,14 @@ fn respond_whole<'a>(shared: &'a Shared, request: &mut Request, streamed: &mut O
             let called = api::door_call(runtime, &ship, agent, interface, method, request.header("Content-Type"), &request.body);
             done(called.map(door_reply)).with("Content-Security-Policy", FILE_POLICY)
         }
+        // A described interface's log in JSON, which the agent itself renders (see `api`):
+        // beside the door, with its headers, and sharing the protobuf route's waiting.
+        ("GET", ["agents", agent, "api", interface, "log", "entries"]) => log_json_entries(shared, &ship, agent, interface, query).with("Content-Security-Policy", FILE_POLICY),
+        ("GET", ["agents", agent, "api", interface, "log", "checkpoint"]) => {
+            let stopping = || shared.stop.load(Ordering::Relaxed);
+            let found = api::log_of(runtime, &ship, agent, interface).map_or_else(api::Unanswered::answered, |()| api::door_log_checkpoint(runtime, &ship, agent, interface, &stopping));
+            done(found.map(door_reply)).with("Content-Security-Policy", FILE_POLICY)
+        }
         ("GET", ["files", "from", other, agent, id, rest @ ..]) => {
             match remote_route(shared, &ship, other, agent, id, rest, request.header("Range")) {
                 Ok(Answer::Stream(download)) => {
@@ -853,6 +861,10 @@ fn respond_whole<'a>(shared: &'a Shared, request: &mut Request, streamed: &mut O
             done(runtime.kept_clear(&ship, &id).map(|cleared| Reply::proto(200, &cleared_reply(cleared)))).with("Content-Security-Policy", FILE_POLICY)
         }
         ("POST", ["ask", other, agent, interface]) => ask_route(shared, &ship, other, agent, interface, query, &request.body).with("Content-Security-Policy", FILE_POLICY),
+        ("POST", ["ask", other, agent, "api", interface, method]) => {
+            let body = std::mem::take(&mut request.body);
+            ask_json_route(shared, &ship, other, agent, interface, method, query, request.header("Content-Type"), body).with("Content-Security-Policy", FILE_POLICY)
+        }
         ("POST", ["agents", agent, "files", "save"]) => save_route(shared, &ship, agent, &request.body).with("Content-Security-Policy", FILE_POLICY),
         ("GET", ["agents", agent, "files", "saves"]) => {
             let listed = runtime.saves(&ship, agent);
@@ -1213,13 +1225,101 @@ const DEFAULT_ASK_WITHIN: Duration = Duration::from_secs(10);
 /// refusal, which carries the other ship's reason, cut short and with no control characters
 /// (a plain text answer, never shown as a page).
 fn ask_route(shared: &Shared, here: &str, other: &str, agent: &str, interface: &str, query: &str, body: &[u8]) -> Reply {
+    // This route names no outcome: its answers are as they always were.
+    let asking = match ask_checks(shared, here, other, agent, interface, query, body.len()) {
+        Ok(asking) => asking,
+        Err((reply, _)) => return reply,
+    };
+    match ask_waiting(shared, here, &asking, agent, interface, body) {
+        Ok(reply) => Reply::new(200, "application/octet-stream", reply).with("Content-Disposition", "attachment"),
+        Err((reply, _)) => reply,
+    }
+}
+
+/// The header the JSON question route names what happened in, on every answer of its own that is
+/// neither the reply nor a fault, with one of the words below. The raw route never carries it.
+const OUTCOME: &str = "Ship-Outcome";
+
+/// The words `OUTCOME` takes: one for each way a question over HTTP can end without a reply, and
+/// for the route's own refusals.
+mod outcome {
+    /// The other ship would not let it be asked (403).
+    pub const DENIED: &str = "denied";
+    /// The agent asked on the other ship failed to answer (502).
+    pub const FAILED: &str = "failed";
+    /// The question or its answer is larger than one of the two ships allows (502).
+    pub const LIMIT: &str = "limit";
+    /// The other ship does not understand questions (501).
+    pub const NOT_UNDERSTOOD: &str = "not-understood";
+    /// The other ship is too busy; try again (503, `Retry-After: 1`).
+    pub const BUSY: &str = "busy";
+    /// The other ship could not be reached (503).
+    pub const UNREACHABLE: &str = "unreachable";
+    /// This ship is not on the network just now (503, `Retry-After: 5`).
+    pub const NO_NETWORK: &str = "no-network";
+    /// No answer came in time (504).
+    pub const TIMED_OUT: &str = "timed-out";
+    /// The question is larger than this ship asks (413).
+    pub const TOO_LARGE: &str = "too-large";
+    /// A name, `within`, this same ship, or a body not said to be JSON (400, 415).
+    pub const BAD_REQUEST: &str = "bad-request";
+    /// Too many requests waiting at once on this server; try again (503, `Retry-After: 1`).
+    pub const TOO_MANY_WAITING: &str = "too-many-waiting";
+    /// The other ship's answer is not what a JSON question answers (502).
+    pub const BAD_REPLY: &str = "bad-reply";
+}
+
+/// A JSON question for a described interface of an agent on another ship (`POST
+/// /ask/<ship>/<agent>/api/<interface>/<method>`, the body the method's input as JSON). The body
+/// is wrapped, untouched, in a `Call` with `json` set, and asked through the same code as
+/// `ask_route` (the names checked, `within` read, the size limit held to the wrapped payload, the
+/// same waiting place); the `CallReply` that comes back is unwrapped (`api::ask_reply_json`).
+/// This ship does not know the other agent's description: only a question can be asked this way,
+/// since the other ship's generated dispatch refuses a command reached as a question
+/// (`ship.wrong-kind`) without running it. Only JSON: 415 otherwise.
+#[allow(clippy::too_many_arguments)]
+fn ask_json_route(shared: &Shared, here: &str, other: &str, agent: &str, interface: &str, method: &str, query: &str, media_type: Option<&str>, body: Vec<u8>) -> Reply {
+    if api::encoding_of(media_type) != Some(api::Encoding::Json) {
+        return Reply::text(415, "send the body as application/json").with(OUTCOME, outcome::BAD_REQUEST);
+    }
+    let call = ship_proto::Call { method: method.to_string(), body, json: true };
+    // Held to the limit before it is encoded, so a payload past it is never made.
+    let asking = match ask_checks(shared, here, other, agent, interface, query, call.encoded_len()) {
+        Ok(asking) => asking,
+        Err((reply, word)) => return reply.with(OUTCOME, word),
+    };
+    let payload = call.encode_to_vec();
+    drop(call);
+    match ask_waiting(shared, here, &asking, agent, interface, &payload) {
+        Ok(reply) => {
+            drop(payload);
+            match api::ask_reply_json(&reply) {
+                (answer, None) => door_reply(answer),
+                (answer, Some(_)) => door_reply(answer).with(OUTCOME, outcome::BAD_REPLY),
+            }
+        }
+        Err((reply, word)) => reply.with(OUTCOME, word),
+    }
+}
+
+/// What a question over HTTP is asked with, once its request is checked.
+struct Asking {
+    other: String,
+    within: Duration,
+}
+
+/// The checks every question over HTTP has, before anything is asked or any place taken: the
+/// ships and names, `within`, and a payload of `size` bytes against `max_ask_bytes`. A refusal
+/// comes with the word the JSON route names it by (`outcome`).
+#[allow(clippy::too_many_arguments)]
+fn ask_checks(shared: &Shared, here: &str, other: &str, agent: &str, interface: &str, query: &str, size: usize) -> Result<Asking, (Reply, &'static str)> {
     let cfg = &shared.runtime.inner.cfg;
     let other = match canonical_ship(other) {
         Ok(other) if other != here => other,
-        _ => return Reply::text(400, "not a ship other than this one"),
+        _ => return Err((Reply::text(400, "not a ship other than this one"), outcome::BAD_REQUEST)),
     };
     if check_agent_name(agent).is_err() || check_target(agent, interface).is_err() {
-        return Reply::text(400, "not a valid agent or interface name");
+        return Err((Reply::text(400, "not a valid agent or interface name"), outcome::BAD_REQUEST));
     }
     let most = Duration::from_millis(cfg.max_ask_millis);
     // Read once: every occurrence of `within` (each key decoded as values are, so `%77ithin` is
@@ -1227,49 +1327,55 @@ fn ask_route(shared: &Shared, here: &str, other: &str, agent: &str, interface: &
     // number of seconds in range: that. Anything else (given more than once, with no `=`, empty,
     // not decodable, not a whole number, out of range), or a key that cannot be decoded:
     // refused, and nothing is asked.
-    let refused = || Reply::text(400, &format!("within is a whole number of seconds, given once, more than nothing and at most {}", most.as_secs()));
+    let refused = || (Reply::text(400, &format!("within is a whole number of seconds, given once, more than nothing and at most {}", most.as_secs())), outcome::BAD_REQUEST);
     let mut given: Vec<Option<&str>> = Vec::new();
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').map_or((pair, None), |(key, value)| (key, Some(value)));
         match decode(key, true) {
             Some(key) if key == "within" => given.push(value),
             Some(_) => {}
-            None => return refused(),
+            None => return Err(refused()),
         }
     }
     let within = match given.as_slice() {
         [] => DEFAULT_ASK_WITHIN.min(most),
         [Some(value)] => match decode(value, true).filter(|seconds| !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit())).and_then(|seconds| seconds.parse::<u64>().ok()).map(Duration::from_secs) {
             Some(within) if !within.is_zero() && within <= most => within,
-            _ => return refused(),
+            _ => return Err(refused()),
         },
-        _ => return refused(),
+        _ => return Err(refused()),
     };
-    if body.len() > cfg.max_ask_bytes {
-        return Reply::text(413, "the question is larger than this ship asks");
+    if size > cfg.max_ask_bytes {
+        return Err((Reply::text(413, "the question is larger than this ship asks"), outcome::TOO_LARGE));
     }
+    Ok(Asking { other, within })
+}
+
+/// Ask, holding a place among the requests waiting for as long as the question waits: the reply,
+/// as it came, or every other outcome in this ship's words, with the word the JSON route names it
+/// by (`outcome`).
+fn ask_waiting(shared: &Shared, here: &str, asking: &Asking, agent: &str, interface: &str, payload: &[u8]) -> Result<Vec<u8>, (Reply, &'static str)> {
     // It waits holding a thread, as a long poll does: it counts among the requests waiting,
     // of which at most half the workers may be at once. (Unlike a download it sends nothing
     // large, so it takes no download place.)
     let waiting = Waiting(&shared.waiting);
     if shared.waiting.fetch_add(1, Ordering::SeqCst) >= shared.cfg.workers.max(2) / 2 {
-        return Reply::text(503, "too many requests waiting at once; try again shortly").with("Retry-After", "1");
+        return Err((Reply::text(503, "too many requests waiting at once; try again shortly").with("Retry-After", "1"), outcome::TOO_MANY_WAITING));
     }
-    let asked = shared.runtime.ask(here, None, &other, agent, interface, body, within);
+    let asked = shared.runtime.ask(here, None, &asking.other, agent, interface, payload, asking.within);
     drop(waiting);
-    match asked {
-        Ok(reply) => Reply::new(200, "application/octet-stream", reply).with("Content-Disposition", "attachment"),
-        Err(AskError::Denied(why)) => Reply::text(403, &format!("the other ship would not let it be asked: {why}")),
-        Err(AskError::Failed) => Reply::text(502, "the agent asked on the other ship failed to answer"),
-        Err(AskError::Limit) => Reply::text(502, "the question or its answer is larger than one of the two ships allows"),
-        Err(AskError::NotUnderstood) => Reply::text(501, "the other ship does not understand questions"),
-        Err(AskError::Busy) => Reply::text(503, "too busy; try again shortly").with("Retry-After", "1"),
-        Err(AskError::Unreachable) => Reply::text(503, "the other ship could not be reached"),
-        Err(AskError::NoNetwork) => Reply::text(503, "this ship is not on the network just now").with("Retry-After", "5"),
-        Err(AskError::NoAnswer) => Reply::text(504, "no answer came in time"),
-        Err(AskError::TooLarge) => Reply::text(413, "the question is larger than this ship asks"),
-        Err(AskError::BadWithin | AskError::BadName) => Reply::text(400, "not a question this ship can ask"),
-    }
+    asked.map_err(|error| match error {
+        AskError::Denied(why) => (Reply::text(403, &format!("the other ship would not let it be asked: {why}")), outcome::DENIED),
+        AskError::Failed => (Reply::text(502, "the agent asked on the other ship failed to answer"), outcome::FAILED),
+        AskError::Limit => (Reply::text(502, "the question or its answer is larger than one of the two ships allows"), outcome::LIMIT),
+        AskError::NotUnderstood => (Reply::text(501, "the other ship does not understand questions"), outcome::NOT_UNDERSTOOD),
+        AskError::Busy => (Reply::text(503, "too busy; try again shortly").with("Retry-After", "1"), outcome::BUSY),
+        AskError::Unreachable => (Reply::text(503, "the other ship could not be reached"), outcome::UNREACHABLE),
+        AskError::NoNetwork => (Reply::text(503, "this ship is not on the network just now").with("Retry-After", "5"), outcome::NO_NETWORK),
+        AskError::NoAnswer => (Reply::text(504, "no answer came in time"), outcome::TIMED_OUT),
+        AskError::TooLarge => (Reply::text(413, "the question is larger than this ship asks"), outcome::TOO_LARGE),
+        AskError::BadWithin | AskError::BadName => (Reply::text(400, "not a question this ship can ask"), outcome::BAD_REQUEST),
+    })
 }
 
 /// What a failure to have a file from another ship looks like to a client.
@@ -1364,13 +1470,14 @@ fn allowed(parts: &[&str]) -> Option<&'static str> {
         ["signout"] | ["devices", _, "revoke"] | ["agents", _, "command"] => Some("POST"),
         ["agents", _, "api"] => Some("GET"),
         ["agents", _, "api", _, _] => Some("POST"),
+        ["agents", _, "api", _, "log", "entries" | "checkpoint"] => Some("GET"),
         ["devices", _] => Some("DELETE"),
         ["agents", _, "files"] | ["agents", _, "files", _, "chunks", _] | ["agents", _, "files", _, "content"] => Some("GET"),
         ["agents", _, "files", "uploads"] | ["agents", _, "files", "uploads", _, "finish"] => Some("POST"),
         ["agents", _, "files", "uploads", _] | ["agents", _, "files", _] => Some("GET, DELETE"),
         ["agents", _, "files", "uploads", _, _] => Some("PUT"),
         ["files", "from", _, _, _] | ["files", "from", _, _, _, "chunks", _] | ["files", "from", _, _, _, "content"] => Some("GET"),
-        ["ask", _, _, _] => Some("POST"),
+        ["ask", _, _, _] | ["ask", _, _, "api", _, _] => Some("POST"),
         _ => None,
     }
 }
@@ -1388,38 +1495,121 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Entries of a log after a given number, optionally waiting a while for there to be some.
-fn entries(shared: &Shared, ship: &str, agent: &str, log: &str, query: &str) -> Result<Reply, Error> {
-    let number = |name: &str| field(query, name).and_then(|value| value.parse::<u64>().ok());
-    let after = number("after").unwrap_or(0);
-    let max_bytes = number("max_bytes").unwrap_or(256 << 10).min(1 << 20) as usize;
-    let wait = Duration::from_secs(number("wait").unwrap_or(0).min(3600)).min(shared.cfg.max_wait);
-    if !wait.is_zero() {
-        // Each waiting request holds a thread, so only so many may wait; the rest are answered
-        // with what there is, and the client asks again.
-        let limit = shared.cfg.workers.max(2) / 2;
-        let slot = Waiting(&shared.waiting);
-        if shared.waiting.fetch_add(1, Ordering::SeqCst) < limit {
-            // In short stretches, so that a server being stopped is not kept waiting.
-            let deadline = Instant::now() + wait;
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() || shared.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let head = shared.runtime.wait_log(ship, agent, log, after, left.min(Duration::from_millis(250)))?;
-                if head.is_some_and(|(seq, _)| seq > after) {
-                    break;
-                }
+/// What `after`, `max_bytes` and `wait` ask of a log's entries, on the protobuf route and the JSON
+/// one alike: read once, the same way for both.
+struct LogQuery {
+    after: u64,
+    max_bytes: usize,
+    wait: Duration,
+}
+
+impl LogQuery {
+    fn read(shared: &Shared, query: &str) -> LogQuery {
+        let number = |name: &str| field(query, name).and_then(|value| value.parse::<u64>().ok());
+        let after = number("after").unwrap_or(0);
+        let max_bytes = number("max_bytes").unwrap_or(256 << 10).min(1 << 20) as usize;
+        let wait = Duration::from_secs(number("wait").unwrap_or(0).min(3600)).min(shared.cfg.max_wait);
+        LogQuery { after, max_bytes, wait }
+    }
+
+    /// The same, for the JSON route, which is strict where the protobuf route is not. Each key is
+    /// decoded once, as the ask routes decode theirs (so `%61fter` is `after`); a key that cannot
+    /// be decoded is refused. Each of `after`, `max_bytes` and `wait` may be given at most once,
+    /// and when given must be a whole number of decimal digits that fits in 64 bits; anything
+    /// else is 400 naming it. The values are taken from those same decoded pairs, and mean what
+    /// `read` makes of a valid value: `max_bytes` 256 KiB by default and at most 1 MiB, `wait`
+    /// at most an hour and at most `max_wait`. `read`, the protobuf route's parser, is untouched.
+    fn strict(shared: &Shared, query: &str) -> Result<LogQuery, Reply> {
+        let mut given: [Option<u64>; 3] = [None; 3];
+        const NAMES: [&str; 3] = ["after", "max_bytes", "wait"];
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').map_or((pair, None), |(key, value)| (key, Some(value)));
+            let Some(key) = decode(key, true) else {
+                return Err(Reply::text(400, "a name in the query cannot be decoded"));
+            };
+            let Some(at) = NAMES.iter().position(|name| *name == key) else { continue };
+            let name = NAMES[at];
+            if given[at].is_some() {
+                return Err(Reply::text(400, &format!("{name} is given more than once")));
+            }
+            let number = value.and_then(|value| decode(value, true)).filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())).and_then(|value| value.parse::<u64>().ok());
+            match number {
+                Some(number) => given[at] = Some(number),
+                None => return Err(Reply::text(400, &format!("{name} is a whole number, written in decimal digits, of at most 64 bits"))),
             }
         }
-        drop(slot);
+        let [after, max_bytes, wait] = given;
+        Ok(LogQuery {
+            after: after.unwrap_or(0),
+            max_bytes: max_bytes.unwrap_or(256 << 10).min(1 << 20) as usize,
+            wait: Duration::from_secs(wait.unwrap_or(0).min(3600)).min(shared.cfg.max_wait),
+        })
     }
-    let entries = shared.runtime.log_entries(ship, agent, log, after, max_bytes)?;
+}
+
+/// Wait up to `wait` for a log to grow past `after`: the one waiting loop, for the protobuf route
+/// and the JSON one. Each waiting request holds a thread, so only so many may wait, together with
+/// questions to other ships; the rest are answered with what there is, and the client asks again.
+/// Its place among the requests waiting is held from before the first look to the end of the
+/// wait, and given back however the wait ends (grown, out of time, the server being stopped, or
+/// an error).
+fn wait_for_entries(shared: &Shared, ship: &str, agent: &str, log: &str, after: u64, wait: Duration) -> Result<(), Error> {
+    if wait.is_zero() {
+        return Ok(());
+    }
+    let limit = shared.cfg.workers.max(2) / 2;
+    let _slot = Waiting(&shared.waiting);
+    if shared.waiting.fetch_add(1, Ordering::SeqCst) < limit {
+        #[cfg(test)]
+        shared.runtime.inner.gates.pass("long poll waiting");
+        // In short stretches, so that a server being stopped is not kept waiting.
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let head = shared.runtime.wait_log(ship, agent, log, after, left.min(Duration::from_millis(250)))?;
+            if head.is_some_and(|(seq, _)| seq > after) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Entries of a log after a given number, optionally waiting a while for there to be some.
+fn entries(shared: &Shared, ship: &str, agent: &str, log: &str, query: &str) -> Result<Reply, Error> {
+    let asked = LogQuery::read(shared, query);
+    wait_for_entries(shared, ship, agent, log, asked.after, asked.wait)?;
+    let entries = shared.runtime.log_entries(ship, agent, log, asked.after, asked.max_bytes)?;
     // Read after the entries, so it is never older than they are. If it is newer, the reader
     // sees it has not caught up and asks again.
     let head = shared.runtime.log_head(ship, agent, log)?;
     Ok(Reply::proto(200, &EntryList { entries, head: Some(log_head(head)) }))
+}
+
+/// A described interface's log in JSON (`GET /agents/<agent>/api/<interface>/log/entries`):
+/// `after`, `max_bytes` and `wait` are checked first (400 for one present and not a whole number,
+/// `LogQuery::strict`), then the interface is looked up (404 for no such agent, description,
+/// interface or log), then they are waited on exactly as on the protobuf route, by the same code
+/// and under the same limit; then the entries are read and rendered by the agent
+/// (`api::door_log_entries`). The worker checks shutdown before submitting each render. A
+/// submitted render can wait for the ship's slot and run during shutdown.
+fn log_json_entries(shared: &Shared, ship: &str, agent: &str, interface: &str, query: &str) -> Reply {
+    let runtime = &shared.runtime;
+    let asked = match LogQuery::strict(shared, query) {
+        Ok(asked) => asked,
+        Err(reply) => return reply,
+    };
+    if let Err(unanswered) = api::log_of(runtime, ship, agent, interface) {
+        return unanswered.answered().map_or_else(failure, door_reply);
+    }
+    if let Err(error) = wait_for_entries(shared, ship, agent, interface, asked.after, asked.wait) {
+        return failure(error);
+    }
+    let stopping = || shared.stop.load(Ordering::Relaxed);
+    api::door_log_entries(runtime, ship, agent, interface, asked.after, asked.max_bytes, &stopping).map_or_else(failure, door_reply)
 }
 
 /// Trade a sign-in code for a token. `access_code_ok` says whether the ship's reusable access
@@ -1515,6 +1705,11 @@ fn home_page(ship: &str, root: &str, current: &Device, devices: &[Device]) -> St
     );
     page(&format!("~{ship}"), &content)
 }
+
+/// A described interface's log in JSON, and a JSON question to another ship.
+#[cfg(test)]
+#[path = "log_json_tests.rs"]
+mod log_json_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1070,3 +1070,30 @@ message CallReply {
     Fault fault = 2;
   }
 }
+
+// The body of a `Call` whose method is `ship.render`, which the HTTP server's JSON routes for a
+// log put to the agent's `read` export, as the owner, under the log's interface: each entry, and
+// the state of a checkpoint if there is one, as the bare encoded message the log holds. It is a
+// payload inside `Call.body`, never anything between ships. A proto method name cannot hold a
+// `.`, so no method of an interface can be named `ship.render`.
+message Render {
+  repeated bytes entries = 1;
+  optional bytes state = 2;
+}
+
+// What generated dispatch answers a `Render` with, as the body of its `CallReply`: one piece for
+// each entry asked, in the same order, and one for the state if a state was asked.
+message Rendered {
+  repeated Piece entries = 1;
+  optional Piece state = 2;
+}
+
+// One entry, or the state, written as proto3 JSON by the agent's own generated code, or why it
+// could not be: it does not decode as the log's type (the decoder's words), or it decodes and
+// cannot be written as JSON (an enum number the code does not know, say).
+message Piece {
+  oneof is {
+    string json = 1;
+    string why = 2;
+  }
+}

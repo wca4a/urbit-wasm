@@ -14,5 +14,5 @@
     "types": [],
     "skipLibCheck": false
   },
-  "files": ["ship.ts", "generated/guestbook.ts", "generated/kit.ts", "examples/guestbook.ts", "test/types.ts"]
+  "files": ["ship.ts", "generated/guestbook.ts", "generated/kit.ts", "examples/guestbook.ts", "examples/follow.ts", "test/types.ts"]
 }

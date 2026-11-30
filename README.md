@@ -198,7 +198,7 @@ against what the first ship's owner was told the counter stands at, and how
 long the question took printed), a question to an interface not open to
 questions refused in the second ship's own words with the first ship's reason,
 and a command sent with its reply wanted coming back with the reply on its
-receipt (checked to be one more than the answer). Two more steps, numbered on
+receipt (checked to be one more than the answer). Three more steps, numbered on
 their own after those eight, show the guestbook, an agent whose interfaces are
 written down once in a proto file (see Describing an agent's interface): the
 first ship's owner calls a command and a question of it through the JSON door,
@@ -206,8 +206,15 @@ the JSON sent and received printed (each answer checked to be 200 and
 `application/json` as received, and the question to find the signature the
 command made), and the first ship's guestbook puts a typed question to the
 second ship's, whose answer it decodes (checked to be the signature the second
-ship's owner made just before). Each ship is given the guestbook in the first
-step, after its two agents are installed and said, and before it starts.
+ship's owner made just before). In the third, the first ship's owner reads the
+guestbook's log as JSON, which the guestbook itself writes (checked to be the
+signature made two steps before, as the log's newest entry), and puts a
+question in JSON to the second ship's guestbook through its own ship (checked
+to be the second ship's signature), and a command sent that way is turned down
+there without running (409, `ship.wrong-kind`, and the second ship's book
+checked to hold as many signatures after as before). Each ship is given the
+guestbook in the first step, after its two agents are installed and said, and
+before it starts.
 Each step says what it is doing, and says no more than it has checked: each
 message carries a word for this run and is reported with the number of the
 entry it became in the other ship's journal. The three command lines are
@@ -272,6 +279,19 @@ With `--ports 4600`, `~sampel-palnet` serves HTTP on port 4603. The script
 signs the book, reads the signature back, has a signature with no name refused
 (`no-name`, caught by its code), and attempts to sign its device out in a
 finally block, including when a guestbook call fails.
+
+The follow example follows the guestbook's log and prints each signature as it
+arrives. Start it in one terminal, and run the guestbook example in another,
+with a second access code or the same one: each signature it makes shows up in
+the first. An append wakes a pending long poll. In the local walkthrough, the
+signature appeared within a second. It runs until Ctrl-C, or, given a number
+after the agent's name, until it has printed that many signatures (an entry
+that is not one is printed and not counted), and signs its device out when it
+stops:
+
+```sh
+node clients/ts/examples/follow.ts http://127.0.0.1:4603 sampel-palnet <access code>
+```
 
 ### Other ways to run it
 
@@ -415,6 +435,7 @@ source rather than something the tests prove.
 | `runtime/tests/serve.rs` | Tests of the `serve` program, run as a process of its own |
 | `runtime/tests/api.rs` | Integration tests of described interfaces: the guestbook and the kit through the runtime and across two ships, the install check, the JSON the generated code reads and writes, and the JSON door |
 | `runtime/src/api_tests.rs` | Tests of the cache's order and what it keeps, an agent whose description was never checked, a module replaced between a call's lookup and its run, and the door's statuses for faults, inside the crate |
+| `runtime/src/log_json_tests.rs` | Tests of a described interface's log in JSON (`ship.render` through the owner's read, the two routes, the halving of render calls and its bound, what each request holds and gives back) and of a question in JSON to another ship, with real runtimes, inside the crate so that the requests waiting can be counted and a render held |
 | `runtime/src/remote_tests.rs` | Tests of fetching a file from another ship, inside the crate so that the ship answering can be made to lie |
 | `runtime/src/kept_tests.rs` | Tests of keeping what was fetched and saving a copy, with the same runtimes and liar, and failures made to happen at chosen points |
 | `runtime/src/ask_tests.rs` | Tests of questions between ships, of receipts that bring a reply, and of refusals (a command turned down on purpose, on one ship and across two, with agents written by hand), with real runtimes, inside the crate so that a network can vanish and the parts that decide can be read |
@@ -423,7 +444,7 @@ source rather than something the tests prove.
 | `proto/src/lib.rs` | The generated messages; `interface_of_service`, the one rule turning a service's name into an interface's; and `is_agent_name`, the one rule for an agent's name, used by the runtime and the client generator |
 | `sdk/src/lib.rs` | Guest-side bindings, and the `agent!` and `typed_agent!` macros |
 | `sdk/src/api.rs` | What generated code stands on: the envelope, `CallError`, typed batches of a log, reading and writing bodies (JSON among them), and the dispatch behind `typed_agent!` |
-| `sdk/src/api/tests.rs` | Tests of the SDK's parts that call no host function (receipts, replies, the compile-time check), run on the machine doing the build |
+| `sdk/src/api/tests.rs` | Tests of the SDK's parts that call no host function (receipts, replies, rendering a log, the compile-time check), run on the machine doing the build |
 | `sdk-build/src/lib.rs` | The code generator: checks a description's files, writes the typed Rust and the description (`ship-sdk-build`) |
 | `sdk-build/src/tests.rs` | Tests of the generator, over proto files written in the tests, and of agents it generated for, built for wasm32 outside the workspace |
 | `proto/src/describe.rs` | The rules a description must follow, read from a module's `ship.api.v1` section: shared by the runtime's install check and the client generator (the `describe` feature) |
@@ -433,9 +454,11 @@ source rather than something the tests prove.
 | `client-gen/tests/examples.rs` | Tests of the client generator over the real modules: the checked-in examples, the same bytes every time, the command line |
 | `client-gen/tests/memory.rs` | What the client generator holds while it works, with a counting allocator |
 | `runtime/tests/describe_memory.rs` | What reading a description holds while it reads, with a counting allocator |
-| `clients/ts/ship.ts` | The TypeScript client's runtime half: sign-in, calls, and the three outcomes |
+| `runtime/tests/render_memory.rs` | What the JSON route for a log holds when a module answers a render with far too many pieces, with a counting allocator |
+| `clients/ts/ship.ts` | The TypeScript client's runtime half: sign-in, calls, a log in JSON read and followed, questions to agents on other ships, and the three outcomes |
 | `clients/ts/generated/` | The clients generated for the guestbook and the kit, checked in |
 | `clients/ts/examples/guestbook.ts` | An example script using the guestbook's client |
+| `clients/ts/examples/follow.ts` | An example script following the guestbook's log, printing each signature as it arrives |
 | `clients/ts/test/` | The scripts Node runs for `runtime/tests/client_ts.rs`, and the type checks (`types.ts`) |
 | `runtime/tests/client_ts.rs` | Tests of the TypeScript client under Node against a real server, and its type checks with the pinned TypeScript |
 | `agents/counter`, `agents/tally` | Toy agents. `counter` keeps counters, publishes a log, and answers questions with its read handler; `tally` reads and sends to `counter`, follows logs, takes receipts, asks questions of other ships and takes their answers |
@@ -765,7 +788,12 @@ and `tally` stay untyped. Nothing in the store changes for it, and a typed
 call is an ordinary payload holding a small envelope, which the runtime runs as
 it runs any other. Two things were added for it beside the envelope, so that a
 command's fault reaches its caller: the host function `refuse`, and, between
-ships, `VERDICT_REFUSED` with `Receipt.fault` (see Faults).
+ships, `VERDICT_REFUSED` with `Receipt.fault` (see Faults). So that an owner's
+device can read a log in JSON, generated dispatch answers one reserved method,
+`ship.render`, for the owner alone, inside the same envelope (see The
+envelope); the HTTP server has two routes for a log beside the door, and one
+for a question in JSON to an agent on another ship (see The JSON door).
+Nothing between ships, in the store, or in the kernel changed for those.
 
 The runtime reads no message types. Bodies, in protobuf or in JSON, are read
 and written by the code generated into the agent, inside the agent's sandbox.
@@ -831,6 +859,35 @@ Faults). Those two, a verdict and a field, were added to the protocol for it,
 add-only. The interface is not in the envelope: it is `Invocation.interface`,
 which the kernel has already checked. Log entries and checkpoint states are the
 bare encoded message, since a log has one type.
+
+One method name is reserved: `ship.render`, which no method can have, since a
+proto method name cannot hold a `.`. The runtime reads no message types, so
+only the agent can write a log's entries as JSON: the HTTP server's routes for
+a log put a `Call` with that method to the agent's `read` export, as the owner,
+under the log's interface, whose body is a `Render { repeated bytes entries;
+optional bytes state }` (each entry, and a checkpoint's state, as the bare
+encoded message), and the reply's body a `Rendered { repeated Piece entries;
+optional Piece state }`, one piece for each entry asked and one for the state if
+one was asked, a `Piece` being `oneof is { string json; string why }`. These
+three messages are in `proto/ship.proto`, add-only, and are only ever a call's
+and a reply's body. Generated code answers it for the `read` export of a
+served interface with a log, through an entry of its own (`Serve::render`), for
+a caller whose `Invocation.source.owner` is set: each entry decoded as the
+log's type and written as JSON by the same writer a typed reply uses, or why not, in the decoder's own words (as
+`Undecoded.why` has them) or, for one that decodes and cannot be written (an
+enum number the code does not know), the JSON writer's words after "it decodes,
+and cannot be written as JSON: ".
+Decode and JSON-writing errors produce a reason. A render call can also reach a
+runtime limit or trap. A state is written the same way as the log's state
+type; a state handed to a history is why it has none ("this log is a history,
+and has no state"). The body must be protobuf: with `json` set it is
+`ship.not-understood`. To anyone but the owner (another agent on the ship,
+another ship, or another ship's owner), and for an interface with no log, it is
+answered exactly as an unknown method is, `ship.no-such-method`, so nothing can
+be learnt or spent by asking; on the command path, as before, it is refused as
+an unknown method. It reads no state and keeps nothing: it is a pure function
+of its input. A module built before this answers `ship.no-such-method` too, and
+must be rebuilt to have its log read in JSON.
 
 The codes the generated code makes start with `ship.`: `ship.no-such-interface`
 (the call came through an interface the agent does not serve, or through none
@@ -1041,7 +1098,17 @@ For a service served, it also has:
 - `Interface`, which implements `ship_sdk::api::Serve<H>` for any `H` that
   implements `Handlers` (and `Checkpoint`): the dispatch `typed_agent!` wires
   to the exports. It reads the body as protobuf, or as JSON when the call says
-  so, and writes the reply the same way.
+  so, and writes the reply the same way. Its `read` dispatch is exactly what it
+  was before rendering, and never renders: `ship.render` reaches it as any
+  method the interface does not have. For an interface with a log, rendering is
+  a separate generated entry, `Serve::render`, which takes the invocation
+  already read and answers anyone but the owner itself exactly as an unknown
+  method (through `ship_sdk::api::__render`; see The envelope); for any other
+  interface that entry is an unknown method. The `read` export `typed_agent!`
+  makes (`ship_sdk::api::__read_by`) reads the invocation once and calls that
+  entry for `ship.render`, with no second host call. A module that wires
+  `Serve::read` by hand, through `ship_sdk::api::__read`, which is kept as it
+  was, gains nothing.
 - In `log`, `append(&Entry) -> u64`, `share(ship)` and `unshare(ship)`.
 
 The description is a `FileDescriptorSet` of the served files and everything
@@ -1049,7 +1116,7 @@ they import, each after what it imports. A file imported and not served keeps
 its messages and enums and loses its services, and the comments on them, so
 that the description names only interfaces the agent serves. Comments are
 kept, for documents to be made from it later; the places in the source that
-carry no comment are dropped. The guestbook's is 8,499 bytes. One larger than
+carry no comment are dropped. The guestbook's is 8,519 bytes. One larger than
 256 KiB, a runtime's default `max_api_bytes`, is said in a cargo warning.
 `api::SERVED` lists the interfaces it serves.
 
@@ -1087,12 +1154,13 @@ state. A typed agent always has a `checkpoint` export: for a history, and for a
 name that is not one of its logs, it answers that there is no state, so that
 log is kept whole. The generated code builds without warnings.
 
-The JSON code costs size: the guestbook's module is 421,876 bytes (418,467 as
-the commit before refusals builds here, which this file once gave as 418,339),
-where it was 218,746 before it had any (serde, serde_json, pbjson and the
-generated impls; the guestbook also gained a method and fields between the two,
-and a field and the refusal path since, so the difference is not the JSON
-code's alone).
+The JSON code costs size: the guestbook's module is 431,939 bytes (421,876
+before it could render its logs, 418,467 as the commit before refusals builds
+here, which this file once gave as 418,339), where it was 218,746 before it had
+any (serde, serde_json, pbjson and the generated impls; the guestbook also
+gained a method and fields between the two, and a field, the refusal path and
+the rendering of its two logs since, so the difference is not the JSON code's
+alone).
 
 ### JSON, as the generated code reads and writes it
 
@@ -1266,6 +1334,232 @@ answers any refusal (see HTTP server for clients). Responses produced by the two
 file routes' Content-Security-Policy. Earlier server refusals use their ordinary
 headers.
 
+#### A log in JSON
+
+Two more routes beside the door give a described interface's log (the log is
+named after its interface) in JSON. Routes in `server.rs`, logic in `api.rs`
+(`log_of`, `door_log_entries`, `door_log_checkpoint`, `render_batches`):
+
+| Method and path | Auth | Answer |
+| --- | --- | --- |
+| `GET /agents/<agent>/api/<interface>/log/entries?after=&max_bytes=&wait=` | device | `{"entries": [...], "head": {"seq": "..", "hash": "<base64>"}}` |
+| `GET /agents/<agent>/api/<interface>/log/checkpoint` | device | `{"seq": "..", "state": {...}}`, or the JSON value `null` when there is none |
+
+An entry is `{"seq": "12", "value": {...}}`, or `{"seq": "13", "undecoded":
+"<base64 of the stored bytes>", "why": "..."}` when the agent could not render
+it; a checkpoint is `{"seq": "..", "state": {...}}` or, the same way,
+`{"seq": "..", "undecoded": "..", "why": ".."}`. The head is where the log
+ended when the entries had been read (`{"seq": "0", "hash": ""}` for a log with
+none): the ship samples the head after selecting the entries and before
+rendering them, and more entries can arrive before the response. Numbers are decimal strings, as the generated code writes a 64-bit
+integer. The route writes `seq`, `undecoded`, the head and the wrapper itself,
+from what it holds; from the agent it takes only each piece's JSON, which it
+checks is UTF-8 and is JSON (one value, nothing after it) before placing it, or
+the piece's words. It never takes a count or a number from the agent: a
+`Rendered` with another number of pieces than were asked, a state when none was
+asked or none when one was, a piece that is neither, or JSON that is not JSON,
+is 502. Signatures are not carried in JSON: the phone trusts its own ship over
+its signed-in connection, and a reader that checks signatures uses the protobuf
+routes, which stay as they were.
+
+`after`, `max_bytes` and `wait` mean what they mean on `GET
+/logs/<agent>/<log>/entries` (`max_bytes` 256 KiB by default and at most 1 MiB;
+the requested growth wait is capped at one hour and at `max_wait`, which
+defaults to 30 seconds); the long poll is the same loop (`wait_for_entries`),
+under the same limit, so the two routes and questions to other ships share at
+most half the workers waiting at once. This route reads its query strictly, by
+its own code (`LogQuery::strict`): each name is decoded once, as the ask routes
+decode theirs (so `%61fter` is `after`), and a name that cannot be decoded is
+400; each of the three may be given at most once ("after is given more than
+once", under any spelling); and each that is given must be a whole number of
+decimal digits that fits in 64 bits (not empty, signed, a fraction or too long),
+or it is 400, "after is a whole number, written in decimal digits, of at most
+64 bits" (or `max_bytes`, or `wait`), before anything else is looked at. The
+values are taken from those same decoded names. The protobuf route uses the
+first literal `name=value` pair for each parameter and applies the default if
+its decoded value does not parse as `u64`; its parser is not touched.
+
+The entries are chosen by `max_bytes` exactly as there (the store hands over
+the first entry even when it alone is larger than `max_bytes`, up to the
+largest an entry may be), and then rendered in batches (`render_batches`): the
+first read call carries one entry; while calls succeed, the next carries twice
+as many as the last; a call that fails on one of the agent's limits (the request
+larger than `max_event_bytes`, the reply larger than `max_reply_bytes`, its
+memory, fuel or time used up), or that traps, is made again with half as many,
+and no later batch is larger than that half; and an entry whose call fails
+alone is given as `undecoded`, with why "could not be written as JSON within
+the agent's limits", or, for a trap, "the agent failed while writing it as
+JSON". So the page is never stuck on one entry. Each successful call or failed
+singleton places at least one entry or is the final call because its first
+candidate would exceed the size budget. Each that fails with more at least
+halves the largest batch, so there are at most as many calls as entries and
+the base-2 logarithm of their number more (rounded down), and, when every call
+fits, the base-2 logarithm of one more than their number (rounded up); none for
+none. A test counts them. Before a `Rendered` is decoded, its pieces are
+counted from its top-level fields, allocating nothing for a well-formed reply
+(unknown fields skipped exactly as prost skips them, groups included, with its
+own depth-bounded skipping), and a count that is not the number asked is 502.
+Every piece of a batch that came back is checked (one of its two forms set, its
+JSON valid UTF-8 JSON) before any of the batch is accepted, so a bad piece
+anywhere in it is 502, even where the size budget would have stopped placement
+before reaching it.
+
+Every `why` the route writes, the agent's or its own, is cut to at most 200
+bytes at a character boundary, with control characters made spaces (the rule a
+fault's message has), before it is placed. Each entry is measured as it will go
+out (its JSON as the agent wrote it, or its base64 and its `why` as escaped,
+with its wrapper) before it is added: once the answer holds one entry, an entry
+that would take the entries past four times the request's `max_bytes`
+(`RENDER_SIZE_FACTOR`; at most 4 MiB) is not added, and rendering stops there.
+No further render call is made once the entries placed have reached that
+budget. Rendering also stops, before its next call, once it has taken longer
+than twice `max_event_millis` of wall clock (`RENDER_TIME_FACTOR`; 10 seconds by
+default).
+Either way the route answers 200 with the entries placed so far, in order. The
+first entry always goes in, whatever its size, so the answer is never empty when
+entries were chosen. The ship samples the head after selecting the entries and
+before rendering them. More entries can arrive before the response; a reader
+that was given a prefix sees from the head that it has not caught up, and asks
+again from the last `seq` it was given. A request that needs the older module to
+render an entry or stored checkpoint returns 501. An empty page or an absent
+checkpoint requires no render call. A render call is a pure function of what it
+is handed: one that traps is halved as above, never answered 502.
+
+| Status | When |
+| --- | --- |
+| 200 | The entries, or the checkpoint |
+| 200 `null` | For the checkpoint, none yet. A log maintained as a history from its creation has no checkpoint. Earlier trims and checkpoints can remain after an interface changes to a history. |
+| 400 | An agent or interface name that is not valid; for the entries, `after`, `max_bytes` or `wait` present and not a whole number of at most 64 bits, naming it |
+| 401, 403, 405 | As for every route: not signed in or no such ship; a cookie-authenticated request other than `GET` not from the ship's own page; a method other than `GET` |
+| 404 | No such agent, no usable description, no such interface, or an interface with no log |
+| 410 | The entries asked for are gone: `{"base": ".."}`, the entry the log now starts after, in JSON |
+| 501 | The agent's read export answered `ship.no-such-method` for `ship.render`. Rebuild an older `typed_agent!` module with the current SDK. For a hand-wired read export, dispatch `ship.render` to the interface's owner-aware `Serve::render`. |
+| 502 | A render answer that is not what was asked for (above: a count of pieces that is not the number asked, a piece that is neither or is not JSON), one that is not a `CallReply`, has neither a body nor a fault, has a fault other than `ship.no-such-method`, or whose body is not a `Rendered` |
+| 503 | The server is being stopped. On either route, the checkpoint's included, the worker checks shutdown before submitting each render. A submitted render can wait for the ship's slot and run during shutdown. The client may receive 503 or see its connection close. |
+| others | What reading the log or a render call returned otherwise, with the statuses the command route gives (a denial among them) |
+
+What each request holds, and when it gives it back:
+
+- A worker thread, from the request read to its answer written, as every
+  request holds one. A client that goes away while its request waits is not
+  noticed until the wait ends (as on the protobuf route). The requested growth
+  wait is capped at one hour and at `max_wait`, which defaults to 30 seconds.
+  The waiting place is released when the wait loop exits. The worker is
+  released after it finishes preparing the response and attempts the write,
+  including when the client disconnected during the wait.
+- A place among the requests waiting, only with a `wait`, only while it waits
+  for the log to grow, taken before the first look and given back however the
+  wait ends: the log grown, the time up, the server being stopped (looked at
+  every 250 ms), or an error. Past the limit the request is answered at once
+  with what there is, as on the protobuf route.
+- The ship's slot: device authentication takes the ship's slot and wakes a
+  sleeping ship. The route then takes the slot for its lookup and each runtime
+  read: once to look the interface up (the kernel names the agent's module, as
+  for the door), at each look of the long poll, once to read the entries and
+  once the head, and once for each render call, each let go when that one is
+  done. The ship may be put to sleep between them. An owner's request
+  waits for the ship's slot without a deadline everywhere in this server, and
+  these routes are no different.
+- Memory, input: the entries chosen, at most `max_bytes` (1 MiB at most) of
+  entry bodies and at most 1,024 entries. The first stored entry is returned
+  whole. Its payload was bounded by `max_event_bytes` when appended and can
+  exceed a later setting. Its signed body also contains log metadata. The
+  payloads are held for the whole request; for each render call a copy of its
+  entries' payloads is made into the `Render`, which is encoded, and the copy
+  let go, before the `Call` around it is encoded, so at most two copies of a
+  batch's payloads are held at once beside the stored ones, and one, the `Call`,
+  while the call runs; then the reply (at most `max_reply_bytes`), and its body
+  taken out of the `CallReply`, counted before its pieces are decoded (a test
+  holds a reply of 400,000 empty pieces for one entry to some three copies of
+  the reply, not the pieces decoded).
+- Memory, output: the answer's entries are at most four times `max_bytes`, or,
+  when the first entry alone is larger, that one entry as written: its JSON (at
+  most `max_reply_bytes`), or its base64 (about four thirds of the largest
+  stored entry, some 1.4 MB at the default `max_event_bytes`) and a `why` of at
+  most 200 bytes (400 escaped). Each entry is measured before anything of it is
+  written, its base64 written straight into its own text, and one entry more is
+  rendered and measured before it is refused. With the head and the framing, a
+  few hundred bytes. While a page is built and written, the request holds at
+  most about three times the answer as written: the staged entry, the page, and
+  the copy the server makes of every answer to write it. The answer as written
+  is at most the size budget plus one largest entry. Tests hold both of the
+  reviewer's cases at a `max_bytes` of 1 (an entry of nearly 1 MiB, and a module
+  whose every `why` is 900,000 NUL characters), and a module that turns each
+  tiny entry into the largest reply it may give, at the largest `max_bytes`, to
+  their final lengths; and `runtime/tests/render_memory.rs` holds the most the
+  request holds, for that page and that entry of nearly 1 MiB, to three times
+  the answer as written beside one copy of the largest stored entry, one of the
+  largest reply, and 64 KiB.
+- Time: each render call is bounded as any read is (`fuel_per_event`,
+  `max_event_millis`). The time budget is looked at before each render call. A
+  call then waits for the ship's slot as any owner request does, so a request can
+  outlast the budget by one wait for the slot and one call. The same holds for
+  the long poll's looks at the head, each of which waits for the slot. The
+  requested growth wait is capped at one hour and at `max_wait`, which defaults
+  to 30 seconds. The worker checks shutdown before submitting each render. A
+  submitted render can wait for the ship's slot and run during shutdown. The
+  client may receive 503 or see its connection close. A test holds a module
+  that never returns to its budget, and the budget's threshold is tested
+  exactly with the elapsed time given.
+
+#### A question in JSON to another ship
+
+`POST /ask/<ship>/<agent>/api/<interface>/<method>?within=` (logic in
+`server.rs`, `ask_json_route`, and `api.rs`, `ask_reply_json`), body
+`application/json` only (415 for anything else, before anything else is
+looked at), as the ship's owner. The body is wrapped, untouched, in a `Call {
+method, body, json: true }` and asked through the same code as `POST
+/ask/<ship>/<agent>/<interface>` (`ask_checks` and `ask_waiting`: the names
+checked, `within` read the same way, the same place among the requests waiting,
+and `max_ask_bytes` held to the wrapped payload, before it is made). The
+`CallReply` that comes back is unwrapped: a body, checked to be UTF-8 JSON, is
+200 `application/json`; a fault is `{"code": .., "message": ..}` with the door's
+status for its code (400, 404, 409, 422); a reply that is not a `CallReply`, has
+neither, or a body that is not JSON, is 502 ("the other ship's answer is not
+what a JSON question answers"). Every other outcome keeps that route's status,
+words and headers, and every answer of this route's own that is neither the
+reply nor a fault also names what happened in a header, `Ship-Outcome`, with one
+of the words below. The raw route carries no such header and answers byte for
+byte as before. (Refusals made before the route is reached, not signed in or
+not from the ship's own page, and a method the address does not take, are the
+server's and name nothing.)
+
+| `Ship-Outcome` | Status | When |
+| --- | --- | --- |
+| `denied` | 403 | The other ship would not let it be asked, with its reason |
+| `failed` | 502 | The agent asked on the other ship failed to answer |
+| `limit` | 502 | The question or its answer is larger than one of the two ships allows |
+| `not-understood` | 501 | The other ship does not understand questions |
+| `busy` | 503, `Retry-After: 1` | A question could not obtain capacity on the asking or answering side |
+| `unreachable` | 503 | The other ship could not be reached |
+| `no-network` | 503, `Retry-After: 5` | This ship is not on the network just now |
+| `timed-out` | 504 | No answer came in time |
+| `too-large` | 413 | The question, wrapped, is larger than this ship asks |
+| `bad-request` | 400, 415 | A name, `within` or this same ship that cannot be asked; a body not said to be JSON |
+| `too-many-waiting` | 503, `Retry-After: 1` | Too many requests waiting at once on this server |
+| `bad-reply` | 502 | The other ship's answer is not what a JSON question answers |
+ This ship does not know the other agent's description and does
+not need it: only a question can be asked this way, since the other ship's
+generated dispatch refuses a command reached as a question (`ship.wrong-kind`,
+409) without running it, and answers `ship.render` from another ship as an
+unknown method (404). The raw route stays for protobuf.
+
+What it holds, and when it gives it back: a worker thread for the whole
+request; a place among the requests waiting from just before the question is
+asked to when `Runtime::ask` returns (at most its `within` and two seconds
+more), given back however it ends, a refusal at the limit, before anything is
+asked, included (nothing else is taken before the checks pass); the body (at
+most `max_body_bytes`), moved into the `Call` and not copied, the encoded
+payload (at most `max_ask_bytes`, checked before it is made) and the copy the
+question takes; and the reply (at most `max_answer_bytes`) and its answer. The
+JSON fault body uses at most six times the combined UTF-8 byte length of its
+code and message, plus 24 bytes of framing. This ship's slot is taken only to
+sign the request in, as for every route (`Runtime::ask` looks only that the
+asking ship's file is there); the other ship is woken for the question as for
+any. A client that goes away is not noticed until the question ends, and a
+server being stopped waits for a question under way to end, as on the raw
+route: at most its `within` and two seconds more.
+
 ### The examples
 
 `agents/guestbook` serves two interfaces from
@@ -1357,8 +1651,14 @@ What the generated file holds:
 
 - Erasable TypeScript only (no `enum`, `namespace` or parameter properties), so
   Node and Bun run it as it is; strict, with no imports and no `any`. It takes
-  the runtime half as a parameter, described by an interface it declares itself
-  (`ShipCaller`), which a `Ship` from `ship.ts` has.
+  the runtime half as a parameter, described by interfaces it declares itself
+  (`ShipCaller`, `ShipLogReader` for a log's functions, and `ShipAsker` for an
+  agent on another ship), which a `Ship` from `ship.ts`, and what `ship.at(...)`
+  gives, have. It declares the types those take and give too: `CallOptions`,
+  `JsonValue`, `ShipLogOptions`, `ShipFollowOptions`, `ShipAskOptions`,
+  `ShipLogEntry`, `ShipLogPage`, `ShipTrimmed`, `ShipLogCheckpoint` and
+  `ShipLogStep`. A message or enum whose TypeScript name is one of these is
+  refused, naming both.
 - Two types for the application messages reachable from served interfaces,
   since the JSON the agent writes and the JSON it reads are not the same shape:
   `Name`, what the ship writes (a field without presence is always there; one
@@ -1366,8 +1666,8 @@ What the generated file holds:
   it is set), and `NameInput`, what the ship reads (every field may be left
   out). A message declared inside another is named after it, `Outer_Inner`. A
   message or enum named as a global type the file uses (`Promise`, `Record`,
-  `Partial`, `AbortSignal`) is written with a trailing `_` (`Promise_`), and its
-  doc comment says so.
+  `Partial`, `AbortSignal`, `AsyncIterable`) is written with a trailing `_`
+  (`Promise_`), and its doc comment says so.
 - Each field under the name the agent's JSON code uses, its declared JSON name
   among them. Plain identifier property names are written directly, and other
   property names are quoted and escaped (`"::pbjson::alias"`). Each is typed as
@@ -1429,8 +1729,27 @@ What the generated file holds:
   as JSON or made a string never calls a command. A command and a question look
   alike to the caller; the doc comment says which, and that a command from a
   device is not exactly-once.
-- For a log, its types only: `<Interface>Entry`, and `<Interface>State`
-  (`never` for a history). There is no function for a log yet.
+- For a log, its types, `<Interface>Entry`, and `<Interface>State` (`never`
+  for a history), and its functions, under `log` on the object the interface's
+  function gives, which then takes `ShipCaller & ShipLogReader`:
+  `log.entries({ after?, maxBytes?, waitSeconds?, signal? })`, resolving to
+  `{ entries, head }` (each entry `{ seq, value }` or `{ seq, undecoded, why }`)
+  (perhaps a prefix of those chosen, see A log in JSON) or to `{ trimmed }` when
+  the entries asked for are gone;
+  `log.checkpoint({ signal? })`, resolving to `{ seq, state }` (or `{ seq,
+  undecoded, why }`) or `undefined` when there is none, not there for a
+  history; and `log.follow({ after?, waitSeconds?, signal? })`, an async
+  iterator of steps, `{ entries, head }` or `{ checkpoint }`. A method whose
+  function would be `log`, beside a log, is refused, naming it.
+- For each interface, a second function, `<interface>On(asker, agent =
+  "<agent>")` (`guestbookOn`), for the agent on another ship: given what
+  `ship.at(otherShip)` gives, it gives an object with a function for each of
+  the interface's questions and nothing else, typed as on this ship and taking
+  `{ withinSeconds?, signal? }`. Commands are not on it, so sending one to
+  another ship from a device does not type-check. It is written for every
+  interface, and holds nothing when the interface has no questions. Its name
+  joins the names the file declares: one that another interface's function
+  would have is refused, naming both.
 - `INTERFACES`, a constant naming each interface's service, its methods with
   their kinds, and its log, for tools. Every key in it is written as a computed
   name, so each is a property of its own (a method named `__proto__` among
@@ -1485,7 +1804,9 @@ Unreachable declarations are indexed and generate no TypeScript. (Decoding the d
 the runtime does too at install, comes before the budget and is held only to
 the 1 MiB input.)
 
-The runtime half needs `fetch`, `URL`, `TextEncoder` and `TextDecoder`:
+The runtime half needs `fetch`, `URL`, `TextEncoder`, `TextDecoder`,
+`setTimeout` and `clearTimeout`, and `performance.now` where there is one (else
+`Date.now`), to time each GET of `follow`:
 
 - `signIn({ url, ship?, code, label, fetch?, signal? })` posts a
   `SignInRequest` to `/signin`, written by hand (a test holds it to the bytes
@@ -1527,8 +1848,79 @@ The runtime half needs `fetch`, `URL`, `TextEncoder` and `TextDecoder`:
   There is no time limit of the client's own: pass a signal to give up.
 - `ship.signOut()` posts `/signout`; any answer but 204 is thrown as a call's
   failure is.
+- `ship.logEntries(agent, iface, { after?, maxBytes?, waitSeconds?, signal?
+  })` and `ship.logCheckpoint(agent, iface, { signal? })` are one GET each of
+  the routes for a log in JSON. `after` is a decimal string or a bigint from 0
+  to 2^64 - 1 (a number, a sign, a leading zero, a fraction, or anything else
+  is refused before anything is sent), and `maxBytes` and `waitSeconds` whole
+  numbers from 0. An answer of entries is checked: entries numbered on from
+  `after` with no gap and none twice, each a value or the bytes as stored and
+  why and not both, and a head no older than they are; anything else is a
+  `ShipError` `failed`. A 410 is a value, `{ trimmed: base }`, not an error,
+  since a follower must act on it. A checkpoint answered with the JSON value
+  `null` is `undefined`; a 404 is `not-found`. A 501 is `not-supported`. The
+  ship may give a prefix of the entries `maxBytes` chose, when rendering them
+  takes longer or comes to more JSON than it allows; the head then shows there
+  is more. What they resolve to is made afresh from the fields checked (the
+  page, its head, each entry, a trim, a checkpoint), never the parsed answer
+  itself, and an answer with fields that contradict its form (a page that also
+  has `base`, `trimmed` or `checkpoint`, a trim with entries or a head, a
+  checkpoint with entries or a head, a checkpoint with both `state` and
+  `undecoded`, an entry with both `value` and `undecoded`) is `failed`. The
+  fields the route itself writes as base64 (`undecoded`, the head's `hash`) are
+  checked to be base64 (the standard alphabet, padded) without being decoded;
+  an application's values pass through as parsed. These routes read exactly
+  the headers a call reads.
+- `ship.logFollow(agent, iface, { after?, waitSeconds?, signal? })` is the one
+  place the client asks again by itself, because reading is safe to repeat:
+  after each step it asks for what comes after the last entry it gave out,
+  waiting up to `waitSeconds` (25 by default, under the ship's 30) each time,
+  and yields only answers that hold entries; when the entries asked for are
+  gone it reads the checkpoint, yields `{ checkpoint }`, and carries on from
+  its `seq` (one that does not reach where the entries now start, or none at
+  all, is a `failed`). After a `no-answer`, or a 503 that is the log route's own
+  answer (marked where the error is made: not a redirect that was refused, nor
+  anything else sorted as `failed`), it waits 1 second, doubling to 30, or the
+  `Retry-After` given, and asks again. After an answer with no entries that came
+  back less than a second after it was asked (the ship's waiting places were
+  full, or no wait was asked), it waits out the rest of that second before asking
+  again, and doubles that floor, to at most 30 seconds, while such answers keep
+  coming; an answer with entries, or one that waited, resets it. Each entries
+  GET is timed separately with `performance.now()` where available. Otherwise
+  the client uses `Date.now()` and treats a negative elapsed time as zero. A wait
+  before a retry is never counted as the next GET's time. It refuses a
+  history that does not add up: a trim whose `base` is not past where it asked
+  from, and a head or a checkpoint `seq` lower than one it has already seen, are
+  `failed`, with the answer's status and `Retry-After`. For a head, the words say
+  the log went back to an earlier state. For a checkpoint: "The reported
+  checkpoint precedes a head this follower already saw. This can happen after
+  compaction or after restoring a copy. Start again from a fresh checkpoint." A
+  caller that starts ahead of the log is let start. It ends without error when its signal aborts,
+  looked at after every wait and before every step, and throws anything else
+  (`not-signed-in`, `not-found`, `not-supported`, ...). Since each answer is
+  checked to run on from where it was asked and each ask starts after the last
+  entry given, it never gives an entry twice and never skips one.
+- `ship.at(otherShip)` gives an asker, `ask(agent, iface, method, body, {
+  withinSeconds?, signal? })`: one POST to the route for a question in JSON,
+  never sent again by the client, its ends as a call's (a `ShipFault` at 400,
+  404, 409 and 422 with a JSON fault) and the route's own, sorted by the word
+  its `Ship-Outcome` header names: `denied` is `forbidden`, `failed` and
+  `bad-reply` are `agent-broke`, `limit` and `too-large` are `too-large`,
+  `not-understood` is `not-supported`, `unreachable` is `unreachable`,
+  `timed-out` is `timed-out`, and `busy`, `no-network`, `bad-request` and
+  `too-many-waiting` are `failed` (with `retryAfterSeconds` where the ship said
+  when to try again). A word the client knows decides before the status is
+  looked at, a 200 included, and before the body is looked at for a fault, so a
+  route's refusal is never taken for the agent's, nor for a reply; a refused
+  redirect still comes first. An answer
+  with no such header, or a word the client does not know, is sorted by its
+  status as a call's answer is. Only this route's answers are read for
+  `Ship-Outcome`.
+  `withinSeconds` is a whole number from 1, sent as `?within=`. Nothing is
+  checked until a question is asked, so `at` never throws.
 - A call ends in exactly one of three ways. The reply (200, JSON). A
-  `ShipFault`, thrown when the agent said no: only a call makes one, and only
+  `ShipFault`, thrown when the agent said no: a local method call or a question
+  to another ship can throw `ShipFault` when the agent refuses it, and only
   at the door's four fault statuses, 400, 404, 409 and 422, when the content
   type is JSON and the body a JSON object with a string `code` and `message`;
   it has `code`, `message` and `status`. `isFault(error, "no-name")` checks the
@@ -1539,9 +1931,12 @@ The runtime half needs `fetch`, `URL`, `TextEncoder` and `TextDecoder`:
   `ShipError` made from an answer, a redirect's among them), and `kind`:
   `not-signed-in` (401, a wrong sign-in code
   among them), `forbidden` (403), `not-found` (404 without a fault),
-  `too-large` (413), `locked` (429), `agent-broke` (502), `failed` (any other
-  status, a redirect, a reply that is not JSON, and everything refused before
-  sending), `no-answer` and `aborted`. A `no-answer` says: "Nothing came back.
+  `too-large` (413), `locked` (429), `agent-broke` (502), `not-supported`
+  (501 from a log's routes, and from a question to another ship as above),
+  `unreachable` and `timed-out` (from a question to another ship, above), `failed` (any other
+  status, a redirect, a reply that is not JSON, an answer that is not what was
+  asked for, and everything refused before sending), `no-answer` and
+  `aborted`. A `no-answer` says: "Nothing came back.
   This covers a ship that could not be reached at all as well as an answer lost
   on the way; the client cannot tell them apart, so treat a command as one that
   may have run." A reply that is not JSON is a `ShipError`, never a
@@ -1562,7 +1957,9 @@ the two typed agents, checked in, and held to a fresh run by a test.
 `clients/ts/examples/guestbook.ts` signs in, signs the book, reads the signature
 back, and is refused (`no-name`), caught by its code. After signing in, the
 example attempts to sign out in a finally block, including when a guestbook call
-fails. Run gives the commands that run it against the walk-through's ships.
+fails. `clients/ts/examples/follow.ts` follows the guestbook's log and prints
+each signature as it arrives, and signs out when it stops. Run gives the
+commands that run them against the walk-through's ships.
 
 ## Storage
 
@@ -2322,7 +2719,9 @@ stored, never over a re-encoding.
 `verify_log(public_key, ship, agent, log, after, entries)` and
 `verify_checkpoint(...)` are public, for clients. They prove the entries are
 genuine and that none is missing between them; to know a reader has all of
-them, it also needs the log's current head from somewhere it trusts.
+them, it also needs the log's current head from somewhere it trusts. An
+owner's device can also read a described interface's log in JSON, rendered by
+the agent, without signatures (see A log in JSON, under The JSON door).
 
 ### Followers on the same ship
 
@@ -4613,7 +5012,11 @@ hold a ship, or its threads, or the runtime's room for reading requests:
    most half the workers at once) for as long as it waits; past that, 503 "too
    many requests waiting at once; try again shortly" with `Retry-After: 1`. Its
    answer is bounded and buffered whole before it is sent, as any small answer
-   is, so it takes no download place.
+   is, so it takes no download place. Beside it, `POST
+   /ask/<ship>/<agent>/api/<interface>/<method>` asks a described interface's
+   question with a JSON body, wrapped in a `Call` with `json` set, through the
+   same code, and unwraps the `CallReply` (see A question in JSON to another
+   ship, under The JSON door).
 3. From inside an agent's handler, `ask_to` (the SDK's `ask::to`): an event is
    one transaction and cannot wait, so the answer comes later, as below.
 
@@ -4914,6 +5317,8 @@ starting at `/`).
 | `POST /ask/<ship>/<agent>/<interface>?within=` | device | A question for an agent on another ship, as this ship's owner; the reply as the body (see Questions between ships) |
 | `GET /agents/<agent>/api` | device | The description of the agent's interfaces, as protobuf (see The JSON door, under Describing an agent's interface, for this and the next, and their statuses) |
 | `POST /agents/<agent>/api/<interface>/<method>` | device | Calls a method of a described interface as the owner, with a JSON or protobuf body, which the agent itself reads; the reply in the same encoding |
+| `GET /agents/<agent>/api/<interface>/log/entries?after=&max_bytes=&wait=`, `GET .../log/checkpoint` | device | A described interface's log in JSON, rendered by the agent (see A log in JSON) |
+| `POST /ask/<ship>/<agent>/api/<interface>/<method>?within=` | device | A question in JSON for a described interface of an agent on another ship (see A question in JSON to another ship) |
 
 - Codes. A one-time code is 128 random bits in hex, made by
   `new_signin_code` on the machine the ship runs on. The reusable access code
@@ -4930,7 +5335,8 @@ starting at `/`).
   carries `Cache-Control: no-store`. A ship that does not exist answers like
   one the caller is not signed in to.
 - Long polls hold a worker thread, so at most half the workers may be waiting
-  at once; the rest are answered straight away.
+  at once, on either route for a log's entries and with questions to other
+  ships; the rest are answered straight away.
 
 `serve` takes `--dir` (required), `--addr` (default `127.0.0.1:8080`),
 `--host-suffix`, `--storage-key-file <file>` (the storage key as 64
@@ -6029,13 +6435,18 @@ ship's own words, both lengths and fingerprints, the first ship off, both
 messages after it comes back, the question answered, the question to the
 journal refused with the first ship's reason, and the reply on the receipt),
 prints no em dash and no exclamation mark, and leaves none of its programs
-running. The guestbook's two steps after the eight make their own checks (the
+running. The guestbook's three steps after the eight make their own checks (the
 signature found by the question, the answer decoded on the first ship, two
 commands refused at the JSON door with 422 and their codes and the book's count,
 read before the first of them, unchanged after each, and a command refused on the second ship whose receipt
-brings the fault, with that ship's count unchanged), and the test sees those
-through the walk-through's exit code and the lines it says (the refusal's JSON,
-the book unchanged, the receipt's line, the other ship unchanged). The answer step 8 says it was given and the reply it says came back
+brings the fault, with that ship's count unchanged; then the log's newest entry
+read as JSON being the signature made two steps before, a question in JSON to
+the second ship answered with its signature, and a command sent that way
+refused with 409 and `ship.wrong-kind`, that ship's count unchanged), and the
+test sees those through the walk-through's exit code and the lines it says (the
+refusal's JSON, the book unchanged, the receipt's line, the other ship
+unchanged, the third step's heading, the entry and the answer in JSON, and the
+command that did not run). The answer step 8 says it was given and the reply it says came back
 are then checked against the first ship's counter, read with the library: the
 reply one more than the answer, and what the counter holds. Each of the four messages it says
 arrived, as entry N of a ship's journal, is then read with the library from
@@ -6305,6 +6716,104 @@ guestbook and the kit built as above, and in `runtime/src/api_tests.rs`,
   rewritten to `app.ship.`; and the
   compile-time comparison of served and wired interfaces. And, in
   `proto/src/lib.rs`, how names turn into interfaces.
+- Rendering a log (`sdk/src/api/tests.rs`, `sdk-build/src/tests.rs`, and
+  `runtime/src/log_json_tests.rs` through `Runtime::read`): an entry that
+  decodes written as the door writes it, one that does not given the decoder's
+  own words, an enum number the code does not know given why it cannot be
+  written, an empty entry, a state as the book; a history's entries rendered
+  and a state handed to it why it has none. The generator test checks the
+  separate `Serve::render` implementation for a served interface with a log and
+  checks that `Serve::read` contains only its ordinary dispatch. And, answered
+  exactly as an unknown method is, an interface with no log, another agent on
+  the ship that may read the interface (a module written by hand that reads
+  it), another ship asking, and the owner's command; JSON and a body that is not a `Render` not understood.
+- The routes for a log in JSON, against a real server: the entries with their
+  values equal to what the door's `Get` writes, the stored bytes and why for an
+  entry that does not decode and for an unknown enum number, the head as the
+  ship has it, three render calls for four entries (one, two, one) and none for
+  an empty log, the headers of the door; `after` and `max_bytes` choosing the
+  same entries as the protobuf route for each of eight queries (a size past the
+  most, another parameter beside, and an encoded digit among them); each of
+  twelve parameters present and not a whole number (empty, no value, signed, a
+  fraction, past 64 bits, given twice with one bad, an exponent) 400 with its
+  name, and the protobuf route reading each as before; a history; every refusal
+  (no such agent, an untyped agent, no such interface, an interface with no
+  log, a name that is not one, not signed in, a ship not there, a method not
+  taken) and no checkpoint yet as 200 `null`; a trimmed log 410 with where it
+  starts, in JSON, its checkpoint rendered whole and read on from; the batches
+  growing from one entry, doubling while they fit and halving on a limit, with
+  their calls counted against the bound for many patterns, the first call always
+  made and a budget's no taking effect before the next; a batch past
+  `max_reply_bytes` halved, an entry whose JSON alone is past it given as not
+  rendered within the limits, and, with too little fuel for any call, every
+  entry given so in exactly one call each; the size budget (a module written by
+  hand that answers each entry with as much JSON as one reply may hold. At
+  `max_bytes=1048576`, six render calls return four entries. At
+  `max_bytes=100000`, three calls return three entries. One entry under a
+  `max_bytes` of 1) and the time budget (a module that never returns,
+  each call stopped at 100 ms: a prefix of the ten entries, each not rendered);
+  with
+  modules written by hand in place of the guestbook, 501 for one built before
+  rendering and 502 for another fault, two pieces for one entry, none, a piece
+  that is not JSON or is JSON and more, one that is neither, a state not asked
+  for, a body that is not `Rendered`, a reply with neither, and one that is not
+  a `CallReply`. A singleton render that traps returns 200 with the stored bytes
+  and the fixed trap reason. For the checkpoint none, an entry not asked for
+  and a state that is not JSON, a state said not to decode given as stored with
+  why, and a piece placed as it came. What each holds: the long poll woken by
+  an append, giving its place back; one long poll on each route filling the
+  limit with four workers, a third answered at once, and a JSON question then
+  refused as too many waiting; a client that goes away holding its place until
+  the wait ends and no later, the worker free after; a server dropped while a
+  poll waits stopping within three seconds, and one held just before it renders
+  rendering nothing once the server is stopping; and a ship put to sleep woken
+  for each route.
+- A question in JSON, across two real runtimes: the other agent's reply, and
+  its faults with their statuses as JSON (422 for an application's code and a
+  rewritten `ship.` one, 400 for a body it cannot read, 404 for no such method
+  and for `ship.render`, 409 for a command, shown not to have run), neither
+  naming an outcome; and each outcome with its `Ship-Outcome` word: the other
+  ship's refusal (`denied`), 415 and 400 for each name, `within` and this same
+  ship (`bad-request`), the size limit held to the wrapped payload (a body that
+  fits alone refused with 413 once wrapped, `too-large`, before it takes a place
+  among the requests waiting, and one at the limit exactly asked), a ship not
+  listed (`unreachable`), 504 held at the network until its time (`timed-out`),
+  answers that are not a JSON question's (`bad-reply`), an agent that traps
+  (`failed`), an answer larger than the other ship gives (`limit`), no network
+  (`no-network`), and the waiting places full (`too-many-waiting`); 401 and 405
+  naming nothing; and the raw route, for each of those it shares, naming
+  nothing; and, with every place among the requests this runtime may send held,
+  `busy`. The JSON client tests exercise `busy` and `not-understood` against a
+  fake server.
+- Bounds on rendering: the pieces of a `Rendered` counted from its top-level
+  fields (unknown fields of every wire type skipped, a matched unknown group
+  among them; a cut length, a cut varint, a group whose end tag is not its own,
+  an end tag with no group, and a piece that is not length-delimited refused,
+  as prost refuses each); a reply of 400,000
+  empty pieces for one entry refused holding some three copies of the reply, in
+  `runtime/tests/render_memory.rs`, a test binary of its own with a counting
+  allocator, which also holds the most a request holds while its page is built
+  and written, for a page of four entries of nearly 1 MiB each and for one
+  entry of nearly 1 MiB at a `max_bytes` of 1; at a `max_bytes` of 1, an entry
+  of nearly 1 MiB going in alone as its base64 and a `why` of at most 200 bytes,
+  the body within those, and a module whose every `why` is 900,000 NUL
+  characters written as 200 spaces; two stored entries both chosen, each written
+  with a `why` of 200 quotes, the second not placed; a first entry of 5 KiB of
+  JSON under a budget of 4 KiB answered after one call, the agent's fault for a
+  batch never asked for; a bad piece behind one past the budget, in the same
+  batch, 502; a checkpoint whose render traps, or passes a limit, given as
+  stored with the fixed words after one call; an agent whose `read` export is
+  wired by hand to its interface's `read`, built for the test, answering
+  another agent's `ship.render`, and the owner's, as an unknown method; a module that traps on every call giving each entry as
+  stored with the trap's words; one entry of seven making every call that
+  carries it trap, it alone given so and the six others rendered; an entry of
+  450,000 empty tags, two bytes a tag on the wire, past an instance's 16 MiB once
+  decoded, given as stored and the entries beside it rendered; the time budget's
+  threshold exactly, with the elapsed time given; the checkpoint held between
+  finding the checkpoint and rendering it while the server is stopped, rendering
+  nothing; and a client gone while its poll is held at the start of its wait,
+  its place kept while held, given back when the wait ends, and both workers then
+  serving at once.
 
 The checks the runtime makes on a description at install, now in
 `ship_proto::describe` and shared with the client generator, are held by the
@@ -6324,7 +6833,10 @@ The TypeScript client (see A client for phones and scripts) is tested in
 - The generator over descriptions made in the tests: each kind of field and
   each well-known type written as the JSON mapping has it, an alias by the
   first name of its number, a map's entry not a type of its own, a log's types
-  and no function for it, only what a served interface reaches written and a
+  and its functions under `log`, each one call of the runtime half (no
+  `checkpoint` for a history, and no reader asked for without a log), the
+  questions of an interface and nothing else in its function for another
+  ship's agent, only what a served interface reaches written and a
   message holding itself ending, nested names, a method taking `Empty` taking
   no input, an element type in parentheses unless it is a plain name (a list
   of `ListValue`, of `FieldMask`), maps keyed by integers and bools saying how
@@ -6356,7 +6868,11 @@ The TypeScript client (see A client for phones and scripts) is tested in
   reserved word, a message `HolderInput` beside `Holder`, a message named as
   one of the file's own types, two messages of one name in two packages,
   `A.B` beside `A_B`, `Promise` beside `Promise_`, a message named as a log's
-  type, interfaces whose functions are reserved words or the same, a
+  type or as each of the file's types for logs and questions to another ship
+  (and one named `AsyncIterable` renamed), a method making the function `log`
+  beside a log, an interface whose function would be another's for its
+  questions on another ship (`demo-on` beside `demo`),
+  interfaces whose functions are reserved words or the same, a
   description past a small budget, and a comment charged at its escaped length
   past a budget twice its source would fit); a description whose strings try to break
   out of string literals and comments, written safely and all in ASCII; and the
@@ -6391,8 +6907,12 @@ The TypeScript client (see A client for phones and scripts) is tested in
   with presence read as always there, an alias that is not the first name,
   appending to a repeated field on a reply, a history's state, an input for a
   method taking `Empty`, a number for a timestamp, `null` for a singular
-  `Value`, a key other than `true` and `false` for a map keyed by bools, and
-  what `signIn` gives used as a ship). The generated-client tests exercise the
+  `Value`, a key other than `true` and `false` for a map keyed by bools,
+  what `signIn` gives used as a ship, a command, another command or the log
+  on an interface's function for another ship's agent, a history's
+  checkpoint, an entry's number given as a number, a caller with no log
+  reader given to an interface with a log, what `ship.at` gives used as a
+  ship, and an entry's value read as another type). The generated-client tests exercise the
   following guestbook and kit JSON cases: a signature with every kind of field
   read back whole, 64-bit integers as a string and a bigint, defaults written
   and unset fields left out, an enum by name and by number, one member of a
@@ -6460,6 +6980,70 @@ The TypeScript client (see A client for phones and scripts) is tested in
   in the path; and the example script. The example tests check that the device
   list is empty after a successful run and after a call to an unknown agent
   fails.
+- Under Node, a log through the generated client, against a real server
+  (`test/logs.mjs`): its entries in JSON (values, the bytes and why for an
+  entry that does not decode and for an unknown enum number, the head), `after`
+  as a string and a bigint, `maxBytes`, a reader ahead of the log; no
+  checkpoint yet, and none to ask for on a history; a trimmed log as a value,
+  `{ trimmed }`, and its checkpoint read on from; `follow` across a trim (the
+  checkpoint first, then every entry from it to the head with no gap), with no
+  entry twice and none skipped while thirty appends race its polls, across a
+  503 with `Retry-After` and across no answer (asked again after a second),
+  across a server stopped and started again on the same address (the Rust
+  test does it when the script asks, by a file, and the script sees its poll
+  cut off), ending without error when its signal aborts while a poll waits and
+  while it pauses, and throwing `not-found`, `agent-broke`, `not-supported` and
+  `not-signed-in`; each option that cannot work refused before anything is
+  sent, by `log.entries` and by `follow`; answers that are not what was asked
+  for refused (a gap, an entry twice, entries not from `after`, an old head, an
+  entry with a value and why or neither, a number for a `seq`, no head, an
+  array, a body not said to be JSON, a trim without where, a checkpoint with
+  nothing, a 404 whatever its words, `null` not said to be JSON, and a
+  checkpoint short of the trim or none while following); `follow` against a
+  server that answers one or two entries at a time, every entry once and in
+  order; a pause on a `Retry-After` of a minute ended at once by an abort once
+  its listener is installed, after one request; answers that come back empty at
+  once paced, on timers handed to the test, at 1, 2, 4, 8, 16, 30 and 30
+  seconds, reset by an answer with entries and by a poll that waited, a 503's
+  backoff not counted as the next GET's time, a wall clock set back or forward
+  an hour changing nothing with `performance.now`, and set back an hour without
+  it changing nothing either, and ended at once by an
+  abort in a pause; empty answers giving no step; no
+  step given once the signal aborts while a whole answer was on its way; a 503
+  reached by a followed redirect ending following after one request; a trim
+  short of the cursor, a head and a checkpoint that went back, a checkpoint
+  short of the trim and none, refused with the status and `Retry-After` of the
+  answer that arrived, and a start ahead of the log let start; what is handed
+  out made from what was checked (extra fields left behind, contradicting
+  fields on the wire's names refused, base64 the route writes that is not
+  base64 refused, an application's value passed as parsed, a follower never
+  taking a contradicting trim); the token in none of the refusals and
+  transport errors of the new routes; a `Retry-After` of a trillion seconds
+  waited as the longest timer there is; a signal whose listener methods throw;
+  and each option of the new calls read once; and the token in none of the
+  errors. Questions to another ship's
+  agent through the generated client, across two real runtimes
+  (`test/asker.mjs`): the reply, each fault by its status, a command refused
+  there and shown not to have run, the other ship's refusal as `forbidden`, a
+  ship not listed as `unreachable`, `too-large`; nothing sent for a `within`,
+  a ship's name or an agent's that cannot work, a body JSON cannot carry, or
+  options that throw, and `at` taking anything; `within` in the address; each
+  `Ship-Outcome` word as its kind against a server made to give it, sorted by
+  the word and not by the status or a `Retry-After`, and with no word, an
+  unknown one, an empty one and one every object inherits sorted by status as a
+  call's answer (a 503, a 504 and a 501 then `failed`), and a fault at each of
+  the four statuses; a recognised word deciding before a fault-shaped body, and
+  at a 200 before the reply, after one POST, and with an unknown word or none
+  that body a fault, or at a 200 the reply; a transport whose answers throw on
+  `Ship-Outcome` leaving a call, a log's entries and signing out answered as
+  before; the token in none of a question's refusals and transport errors; its
+  options read once; each question sent once whatever comes
+  back; and the token in none of the errors. And the follow example, printing
+  signatures and signing out (asked for one, it prints an entry that is not a
+  signature without counting it and stops at the first signature, though the
+  second came in the same answer), failing for an agent that is not there and
+  still signing out, and printing a checkpoint's `why` when its state could not
+  be written.
 - Without `node` on the path, each test that needs it prints one loud line,
   past the harness's capture, and passes, unless `SHIP_REQUIRE_NODE=1` is set,
   when it fails. The probe for `node`, `npm ci`, each script and each type
@@ -7040,12 +7624,42 @@ These are stated in the source.
   written as JSON (see JSON, as the generated code reads and writes it, for
   this and the other edges of the tool, which is not made to conform beyond
   what it does).
-- Log entries over HTTP, and questions to other ships through `/ask/...`, are
-  still raw bytes: the door passes only calls to methods.
+- A phone following a log learns of changes by long polling: one request held
+  open while it waits. The requested growth wait is capped at one hour and at
+  `max_wait`, which defaults to 30 seconds. At most half the server's workers
+  waiting at once, long polls on either route and questions to other ships
+  together. There are no websockets and no server-sent events.
+- A log's entries in JSON carry no signatures; a reader that checks them uses
+  the protobuf routes. A request that needs the older module to render an entry
+  or stored checkpoint returns 501. An empty page or an absent checkpoint
+  requires no render call.
+- A client that goes away while its long poll or its question waits is not
+  noticed until the wait ends. The requested growth wait is capped at one hour
+  and at `max_wait`, which defaults to 30 seconds. The waiting place is released
+  when the wait loop exits. The worker is released after it finishes preparing
+  the response and attempts the write, including when the client disconnected
+  during the wait.
+- The time budget is looked at before each render call. A call then waits for
+  the ship's slot as any owner request does, so a request can outlast the budget
+  by one wait for the slot and one call. The same holds for the long poll's
+  looks at the head.
+- Rendering a log in JSON stops at a time budget (twice `max_event_millis`) and
+  a size budget (four times `max_bytes` of JSON), answering with the entries
+  rendered so far: a module that is slow or verbose has its log read a few
+  entries at a time.
+- From a device only questions reach another ship; a command to another ship
+  must go through an agent on the owner's own ship. A question in JSON to
+  another ship is never sent again by the client.
+- The TypeScript client sorts the answers of a question to another ship by the
+  `Ship-Outcome` header the ship names them with; a proxy that drops it leaves
+  the client sorting by status alone, as for a call (a 503 or 504 is then
+  `failed`).
 - Nothing checks that a new version of a description is compatible with the
   old one: a replaced module's description is taken as it is.
 - A ship cannot yet ask another ship which interfaces, or which version of
-  one, it speaks.
+  one, it speaks. Safe retries of a command from a device (command ids the
+  ship remembers) and pages for a browser served off the ship are not built
+  either.
 - The runtime does not check that a description's types resolve. The embedded
   description keeps the standard options represented by `prost-types` 0.14.5.
   Building it drops custom option values and unrepresented standard options
@@ -7092,10 +7706,10 @@ These are stated in the source.
 - A description is read the first time it is asked for after a start (what a
   compiled module holds of one is learnt when it is compiled), and nothing of
   it is kept across a restart.
-- The JSON code makes a typed agent's module larger (the guestbook's is 421,876
+- The JSON code makes a typed agent's module larger (the guestbook's is 431,939
   bytes, where it was 218,746 before it had JSON, and a method and fields
-  fewer), and reading and writing JSON costs the agent's own
-  fuel, time and memory, within the event's limits.
+  fewer), and reading and writing JSON, rendering a log among it, costs the
+  agent's own fuel, time and memory, within the event's limits.
 - A command sent from a device through the TypeScript client is not
   exactly-once, and unknown when its answer is lost. The client never sends a
   call again by itself. The `fetch` underneath may, in the cases its standard
@@ -7112,9 +7726,9 @@ These are stated in the source.
   ship's own page: the server answers no CORS preflight, a cookie-authenticated
   `POST` must come from the ship's own page, and the ship has no way to serve an
   app's page. Phone apps and scripts are not browsers and are not affected.
-- The generator produces TypeScript clients for commands and questions. Log
-  entries and cross-ship questions still use raw protobuf. There is no Swift or
-  Kotlin client, and nothing is on npm.
+- The generator produces TypeScript clients for commands and questions, a
+  log's entries, checkpoint and following, and questions to an agent on
+  another ship. There is no Swift or Kotlin client, and nothing is on npm.
 - The TypeScript client is types and thin calls; it does not check values
   against the schema. For a map keyed by integers, two spellings of one number,
   such as `1` and `01`, are one key to the ship, and one of the two values is

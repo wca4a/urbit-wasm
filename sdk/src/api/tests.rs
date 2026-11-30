@@ -70,3 +70,63 @@ fn a_reply_is_written_in_the_form_the_call_asked_for_and_reserved_codes_are_rewr
     assert_eq!(__reply::<Int64Value>(Err(fault("ship.no-such-method", "m")), true), Err(fault("app.ship.no-such-method", "m")));
     assert_eq!(__reply::<Int64Value>(Err(fault("mine", "m")), true), Err(fault("mine", "m")));
 }
+
+fn piece_of(piece: &ship_proto::Piece) -> Result<&str, &str> {
+    match piece.is.as_ref().expect("a piece is one or the other") {
+        ship_proto::piece::Is::Json(json) => Ok(json),
+        ship_proto::piece::Is::Why(why) => Err(why),
+    }
+}
+
+/// `ship.render` writes each entry and the state as JSON, says why for each that does not decode
+/// or cannot be written, answers anyone but the owner as an unknown method is answered, and
+/// refuses a body that is not a protobuf `Render`.
+#[test]
+fn a_render_writes_each_piece_or_says_why_and_is_the_owners_alone() {
+    use pbjson_types::{Field, Int64Value};
+    let entry: fn(&[u8]) -> ship_proto::Piece = __piece::<Int64Value>;
+    let state: fn(&[u8]) -> ship_proto::Piece = __piece::<Field>;
+    let unknown_kind = Field { kind: 99, ..Default::default() }.encode_to_vec();
+    let asked = ship_proto::Render { entries: vec![Int64Value { value: 7 }.encode_to_vec(), vec![0xff, 0xff, 0xff], Vec::new()], state: Some(unknown_kind) };
+    let body = asked.encode_to_vec();
+    let rendered = ship_proto::Rendered::decode(&*render("book", &body, false, entry, Some(state)).unwrap()).unwrap();
+    assert_eq!(rendered.entries.len(), 3);
+    assert_eq!(piece_of(&rendered.entries[0]), Ok("\"7\""));
+    // The decoder's own words, as `Undecoded::why` has them.
+    let undecoded = Int64Value::decode(&[0xff, 0xff, 0xff][..]).unwrap_err().to_string();
+    assert_eq!(piece_of(&rendered.entries[1]), Err(undecoded.as_str()));
+    assert_eq!(piece_of(&rendered.entries[2]), Ok("\"0\""));
+    let written = piece_of(rendered.state.as_ref().unwrap()).unwrap_err();
+    assert!(written.starts_with("it decodes, and cannot be written as JSON: "), "{written}");
+    // No state asked, none answered; a state for a history is why there is none.
+    let bare = ship_proto::Render { entries: vec![], state: None }.encode_to_vec();
+    assert_eq!(ship_proto::Rendered::decode(&*render("book", &bare, false, entry, Some(state)).unwrap()).unwrap(), ship_proto::Rendered::default());
+    let history = ship_proto::Rendered::decode(&*render("book", &body, false, entry, None).unwrap()).unwrap();
+    assert_eq!(piece_of(history.state.as_ref().unwrap()), Err(HISTORY_HAS_NO_STATE));
+    // Through the generated entry: anyone but the owner itself (another agent, another ship, no
+    // source at all) is answered exactly as an unknown method is; the owner is rendered for.
+    let by = |owner: Option<bool>| Invocation { source: owner.map(|owner| ship_proto::Source { owner, ..Default::default() }), ..Default::default() };
+    for other in [by(Some(false)), by(None)] {
+        assert_eq!(__render("book", &other, &body, false, entry, Some(state)), Err(__no_such_method("book", RENDER)));
+    }
+    assert_eq!(__render("book", &by(Some(true)), &body, false, entry, Some(state)), render("book", &body, false, entry, Some(state)));
+    // An interface's `read` never renders, and an interface with no log of its own answers its
+    // render entry as an unknown method.
+    struct Plain;
+    impl Serve<()> for Plain {
+        const INTERFACE: &'static str = "plain";
+        fn command(method: &str, _: &[u8], _: bool) -> Result<Vec<u8>, Fault> {
+            Err(__no_such_method("plain", method))
+        }
+        fn read(method: &str, _: &[u8], _: bool) -> Result<Vec<u8>, Fault> {
+            Err(__no_such_method("plain", method))
+        }
+        fn checkpoint() -> Option<Vec<u8>> {
+            None
+        }
+    }
+    assert_eq!(<Plain as Serve<()>>::render(&by(Some(true)), &body, false), Err(__no_such_method("plain", RENDER)));
+    // JSON, or a body that is not a Render: not understood.
+    assert_eq!(render("book", &body, true, entry, Some(state)).unwrap_err().code, NOT_UNDERSTOOD);
+    assert_eq!(render("book", &[0x0a, 0x05], false, entry, Some(state)).unwrap_err().code, NOT_UNDERSTOOD);
+}

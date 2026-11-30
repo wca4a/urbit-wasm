@@ -537,6 +537,8 @@ struct Interface {
     service: String,
     factory: String,
     renamed: Option<Rename>,
+    /// The function for the interface's questions on another ship (`<interface>On`).
+    asker: String,
     pascal: String,
     methods: Vec<Method>,
     log: Option<Log>,
@@ -647,9 +649,18 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        // The object the interface's function gives holds the log's functions under `log`, so no
+        // method's function may be named so beside a log.
+        if let (Some(_), Some(method)) = (&log, functions.get("log")) {
+            return self.budget.refuse(method.len() + full.len() + 3, || {
+                format!("method {} of service {} makes the function \"log\", which is where the interface's log is read: rename it", printable(method), printable(&full))
+            });
+        }
         let (factory, renamed) = unimplicit(camel(&service.interface));
+        self.budget.spend(service.interface.len() + 2 + ENTRY)?;
+        let asker = camel(&service.interface) + "On";
         let docs = self.comments_of(file_index, &[6, service_index as i32])?;
-        Ok(Interface { name: service.interface.clone(), service: full, factory, renamed, pascal: pascal(&service.interface), methods, log, docs })
+        Ok(Interface { name: service.interface.clone(), service: full, factory, renamed, asker, pascal: pascal(&service.interface), methods, log, docs })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -939,6 +950,74 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// The log's functions, under `log` on the object an interface's function gives: `entries`,
+    /// `checkpoint` (not for a history) and `follow`, each one call of the runtime half.
+    fn log_functions(&mut self, out: &mut String, interface: &Interface, stateful: bool, iface_literal: &str) -> Result<(), Refused> {
+        let pascal = &interface.pascal;
+        let line = self.line(interface.name.len(), || format!("The log of interface `{}` in JSON, rendered by the agent itself. Entries carry no signatures: a reader that checks them uses the protobuf routes.", interface.name))?;
+        self.docs(out, 2, &[line])?;
+        self.put(out, &["    log: {\n"])?;
+        let trimmed = if stateful { LOG_TRIMMED_DOC } else { HISTORY_TRIMMED_DOC };
+        self.budget.spend(LOG_ENTRIES_DOC.len() + trimmed.len() + 1)?;
+        self.docs(out, 3, &[format!("{LOG_ENTRIES_DOC} {trimmed}")])?;
+        self.put(out, &["      entries(options?: ShipLogOptions): Promise<ShipLogPage<", pascal, "Entry> | ShipTrimmed> {\n        return ship.logEntries(agent, ", iface_literal, ", options) as Promise<ShipLogPage<", pascal, "Entry> | ShipTrimmed>;\n      },\n"])?;
+        if stateful {
+            self.budget.spend(LOG_CHECKPOINT_DOC.len())?;
+            self.docs(out, 3, &[LOG_CHECKPOINT_DOC.to_string()])?;
+            self.put(out, &["      checkpoint(options?: CallOptions): Promise<ShipLogCheckpoint<", pascal, "State> | undefined> {\n        return ship.logCheckpoint(agent, ", iface_literal, ", options) as Promise<ShipLogCheckpoint<", pascal, "State> | undefined>;\n      },\n"])?;
+        }
+        let follow = if stateful { LOG_FOLLOW_DOC } else { HISTORY_FOLLOW_DOC };
+        self.budget.spend(follow.len())?;
+        self.docs(out, 3, &[follow.to_string()])?;
+        self.put(out, &["      follow(options?: ShipFollowOptions): AsyncIterable<ShipLogStep<", pascal, "Entry, ", pascal, "State>> {\n        return ship.logFollow(agent, ", iface_literal, ", options) as AsyncIterable<ShipLogStep<", pascal, "Entry, ", pascal, "State>>;\n      },\n"])?;
+        self.put(out, &["    },\n"])
+    }
+
+    /// The function for an interface's questions on another ship (`<interface>On`), holding only
+    /// its questions, so that a command to another ship from a device does not type-check.
+    fn asker_function(&mut self, out: &mut String, interface: &Interface, agent_literal: &str, iface_literal: &str) -> Result<(), Refused> {
+        let line = self.line(interface.name.len() + printable_len(&interface.service), || {
+            format!("The questions of interface `{}` (service `{}`), put to the agent on another ship as this ship's owner, through what `ship.at(otherShip)` gives. `agent` is the name the agent is installed under there.", interface.name, printable(&interface.service))
+        })?;
+        self.put(out, &["\n"])?;
+        self.budget.spend(ASKER_DOC.len() + ENTRY)?;
+        self.docs(out, 0, &[line, String::new(), ASKER_DOC.to_string()])?;
+        self.put(out, &["export function ", &interface.asker, "(asker: ShipAsker, agent: string = ", agent_literal, ") {\n  return {\n"])?;
+        for method in &interface.methods {
+            if method.kind != Kind::Question {
+                continue;
+            }
+            let line = self.line(printable_len(&method.name), || format!("A question (`{}`), put to the agent on the other ship: it only reads, and keeps nothing there. The client never sends it again by itself.", comment_name(&method.name)))?;
+            let mut docs = vec![line];
+            if let Some(why) = method.renamed {
+                let line = self.line(method.function.len() * 3, || why.note(&method.function))?;
+                docs.push(line);
+            }
+            self.budget.spend(3 * WORDS + 128)?;
+            if method.empty {
+                docs.push("Its input is google.protobuf.Empty, so it takes none, and `{}` is sent.".to_string());
+            } else if let Some(note) = method.input.note {
+                docs.push(format!("Its input is {note}"));
+            }
+            if let Some(note) = method.output.note {
+                docs.push(format!("Its reply is {note}"));
+            }
+            if let Some(object) = method.output.object.note(false) {
+                docs.push(object.to_string());
+            }
+            self.docs(out, 2, &docs)?;
+            let property = self.property(&method.function)?;
+            let method_literal = self.literal(&method.name)?;
+            let output = &method.output.output;
+            if method.empty {
+                self.put(out, &["    ", &property, "(options?: ShipAskOptions): Promise<", output, "> {\n      return asker.ask(agent, ", iface_literal, ", ", &method_literal, ", {}, options) as Promise<", output, ">;\n    },\n"])?;
+            } else {
+                self.put(out, &["    ", &property, "(input: ", &method.input.input, ", options?: ShipAskOptions): Promise<", output, "> {\n      return asker.ask(agent, ", iface_literal, ", ", &method_literal, ", input, options) as Promise<", output, ">;\n    },\n"])?;
+            }
+        }
+        self.put(out, &["  };\n}\n"])
+    }
+
     /// The file, from what was gathered.
     fn finish(&mut self, agent: &str, mut interfaces: Vec<Interface>, fields: &HashMap<usize, Vec<FieldOut>>) -> Result<String, Refused> {
         // The names the file declares, each once.
@@ -987,12 +1066,16 @@ impl<'a> Writer<'a> {
             if let Some(other) = values.insert(interface.factory.clone(), format!("interface {}", interface.name)) {
                 return self.budget.refuse(other.len() + interface.name.len() * 2, || format!("{other} and interface {} both make the function {}: rename one", interface.name, interface.factory));
             }
+            // The function for its questions on another ship joins the names a file declares.
+            if let Some(other) = values.insert(interface.asker.clone(), format!("the questions of interface {}", interface.name)) {
+                return self.budget.refuse(other.len() + interface.name.len() * 2 + 32, || format!("{other} and the questions of interface {} both make the function {}: rename one", interface.name, interface.asker));
+            }
         }
 
         let mut out = String::new();
         self.put(&mut out, &["// Generated by ship-client-gen from the description the agent's module carries (ship.api.v1),\n"])?;
         self.put(&mut out, &["// for the agent \"", agent, "\". Do not edit it: run the generator again. It imports nothing.\n"])?;
-        self.put(&mut out, &["// Pass each interface factory a Ship from ship.ts. The CLI copies ship.ts beside this file\n// unless --no-runtime is set.\n\n"])?;
+        self.put(&mut out, &["// Pass a `Ship` to a local interface factory and `ship.at(otherShip)` to its remote question\n// factory. The CLI copies ship.ts beside this file unless --no-runtime is set.\n\n"])?;
         self.put(&mut out, &[PREAMBLE])?;
         for &at in &reached {
             let (name, renamed, full) = names.remove(&at).expect("named above");
@@ -1058,7 +1141,7 @@ impl<'a> Writer<'a> {
                 // Each doc is taken, not copied: it is written once.
                 let mut docs = std::mem::take(&mut log.docs);
                 let line = self.line(interface.name.len() + printable_len(&log.method), || {
-                    format!("The type of every entry in the log of interface `{}` (`{}`). There is no function for the log yet.", interface.name, comment_name(&log.method))
+                    format!("The type of every entry in the log of interface `{}` (`{}`), whose functions are under `log` on the object the interface's function gives.", interface.name, comment_name(&log.method))
                 })?;
                 push_paragraph(&mut docs, &line);
                 if let Some(object) = log.entry.object.note(false) {
@@ -1079,7 +1162,7 @@ impl<'a> Writer<'a> {
                         self.put(&mut out, &["export type ", &interface.pascal, "State = ", &state.output, ";\n"])?;
                     }
                     None => {
-                        let line = self.line(interface.name.len(), || format!("The log of interface `{}` is a history, kept whole: no checkpoint, so no state.", interface.name))?;
+                        let line = self.line(0, || "This history declares no checkpoint state type. A checkpoint saved before conversion can remain.".to_string())?;
                         self.docs(&mut out, 0, &[line])?;
                         self.put(&mut out, &["export type ", &interface.pascal, "State = never;\n"])?;
                     }
@@ -1097,7 +1180,8 @@ impl<'a> Writer<'a> {
             }
             self.docs(&mut out, 0, &docs)?;
             let agent_literal = self.literal(agent)?;
-            self.put(&mut out, &["export function ", &interface.factory, "(ship: ShipCaller, agent: string = ", &agent_literal, ") {\n  return {\n"])?;
+            let reader = if interface.log.is_some() { "ShipCaller & ShipLogReader" } else { "ShipCaller" };
+            self.put(&mut out, &["export function ", &interface.factory, "(ship: ", reader, ", agent: string = ", &agent_literal, ") {\n  return {\n"])?;
             let iface_literal = self.literal(&interface.name)?;
             for method in &mut interface.methods {
                 let mut docs = std::mem::take(&mut method.docs);
@@ -1134,7 +1218,11 @@ impl<'a> Writer<'a> {
                     self.put(&mut out, &["    ", &property, "(input: ", &method.input.input, ", options?: CallOptions): Promise<", output, "> {\n      return ship.call(agent, ", &iface_literal, ", ", &method_literal, ", input, options) as Promise<", output, ">;\n    },\n"])?;
                 }
             }
+            if let Some(log) = &interface.log {
+                self.log_functions(&mut out, interface, log.state.is_some(), &iface_literal)?;
+            }
             self.put(&mut out, &["  };\n}\n"])?;
+            self.asker_function(&mut out, interface, &agent_literal, &iface_literal)?;
         }
 
         self.put(&mut out, &["\n"])?;
@@ -1163,11 +1251,44 @@ impl<'a> Writer<'a> {
 const NEVER_AGAIN: &str = "The client never sends a call again by itself. The `fetch` underneath may, in the cases its standard allows (an answer of 421 from something in front of the ship, for one); a ship itself never gives such an answer.";
 
 /// The names the generated file declares for itself, apart from the messages'.
-const OWN_TYPES: [&str; 3] = ["ShipCaller", "CallOptions", "JsonValue"];
+const OWN_TYPES: [&str; 13] = [
+    "ShipCaller",
+    "CallOptions",
+    "JsonValue",
+    "ShipLogReader",
+    "ShipAsker",
+    "ShipLogOptions",
+    "ShipFollowOptions",
+    "ShipAskOptions",
+    "ShipLogEntry",
+    "ShipLogPage",
+    "ShipTrimmed",
+    "ShipLogCheckpoint",
+    "ShipLogStep",
+];
 
 /// The global type names the generated file uses. A message or enum named as one of them is
 /// written with a trailing `_`, so that it does not hide the global.
-const GLOBALS: [&str; 4] = ["Promise", "Record", "Partial", "AbortSignal"];
+const GLOBALS: [&str; 5] = ["Promise", "Record", "Partial", "AbortSignal", "AsyncIterable"];
+
+/// What a log's `entries` says of itself.
+const LOG_ENTRIES_DOC: &str = "The entries after `after` (from the first, by default), as many as `maxBytes` of them take on the ship (256 KiB by default, at most 1 MiB, and always at least one when there is one), waiting up to `waitSeconds` for there to be some (no wait by default). The requested growth wait is capped at one hour and at `max_wait`, which defaults to 30 seconds. Each is its value, rendered by the agent, or, when the agent could not render it, the bytes as stored, in base64, and why. The ship may give fewer, a prefix of those, when rendering them takes longer or comes to more JSON than it allows; ask again from the last `seq`. The ship samples the head after selecting the entries and before rendering them. More entries can arrive before the response.";
+
+/// What a log's `entries` says of a trim, for a log with a checkpoint and for a history.
+const LOG_TRIMMED_DOC: &str = "Resolves to `{ trimmed }` when the entries asked for are gone: read `checkpoint` and carry on from its `seq`.";
+const HISTORY_TRIMMED_DOC: &str = "Resolves to `{ trimmed }` when the entries asked for are gone. A log maintained as a history from its creation has no checkpoint. Earlier trims and checkpoints can remain after an interface changes to a history. This generated history interface exposes no checkpoint function.";
+
+/// What a log's `checkpoint` says of itself.
+const LOG_CHECKPOINT_DOC: &str = "The log's newest checkpoint: the state as of entry `seq`, rendered by the agent (or the bytes as stored, in base64, and why, when it could not), or undefined when there is none.";
+
+/// What a log's `follow` says of itself.
+const LOG_FOLLOW_DOC: &str = "Every entry after `after`, as it comes: one step for each answer that holds entries, and `{ checkpoint }` when the entries asked for are gone (replace what you hold with its state and carry on from its `seq`). It asks again by itself, waiting up to `waitSeconds` (25 by default) each time; after no answer, or the log route's own 503, it waits 1 second, doubling to 30, or what Retry-After says, and asks again; after an empty answer that came back in less than a second it waits out the rest of a second, doubling while such answers keep coming. It never gives an entry twice and never skips one. It throws if a head goes back (the log went back to an earlier state), and if the reported checkpoint precedes a head this follower already saw. This can happen after compaction or after restoring a copy. Start again from a fresh checkpoint. It ends when its signal aborts, and throws on anything else.";
+
+/// The same, for a history. Following a history can yield a checkpoint saved before conversion.
+const HISTORY_FOLLOW_DOC: &str = "Following yields pages of entries. If the requested entries were trimmed before this log became a history, it can yield `{ checkpoint }` with the saved `seq`, `undecoded`, and `why`, then continue after that sequence. It asks again by itself, waiting up to `waitSeconds` (25 by default) each time; after no answer, or the log route's own 503, it waits 1 second, doubling to 30, or what Retry-After says, and asks again; after an empty answer that came back in less than a second it waits out the rest of a second, doubling while such answers keep coming. It never gives an entry twice and never skips one, and throws if the log went back to an earlier state (the ship was restored): start again from nothing then. It ends when its signal aborts, and throws on anything else. This interface exposes no checkpoint function.";
+
+/// What the function for an interface's questions on another ship says of itself.
+const ASKER_DOC: &str = "Only questions are here: from a device a command reaches another ship only through an agent on this ship. The other ship's agent reads the JSON itself; this ship does not know its description.";
 
 /// The constant naming the interfaces. It starts with a capital, so no interface's function
 /// (which starts with a small letter) can be it.
@@ -1190,6 +1311,59 @@ export interface CallOptions {
  * When a JSON value is an object, use `Object.hasOwn` before reading a key supplied from outside the program.
  */
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+
+/** What the generated log functions need of the runtime half: a `Ship` from ship.ts has it. */
+export interface ShipLogReader {
+  logEntries(agent: string, iface: string, options?: ShipLogOptions): Promise<unknown>;
+  logCheckpoint(agent: string, iface: string, options?: CallOptions): Promise<unknown>;
+  logFollow(agent: string, iface: string, options?: ShipFollowOptions): AsyncIterable<unknown>;
+}
+
+/** What the generated functions for an agent on another ship need of the runtime half: what `ship.at(otherShip)` gives has it. */
+export interface ShipAsker {
+  ask(agent: string, iface: string, method: string, body: unknown, options?: ShipAskOptions): Promise<unknown>;
+}
+
+/** What a log's entries are read with. `after` is an entry's number, a decimal string or a bigint. */
+export interface ShipLogOptions {
+  readonly after?: string | bigint;
+  readonly maxBytes?: number;
+  readonly waitSeconds?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** What a log is followed with. `after` is an entry's number, a decimal string or a bigint. */
+export interface ShipFollowOptions {
+  readonly after?: string | bigint;
+  readonly waitSeconds?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** What a question to another ship may be given beside its input: how long, in whole seconds, it is given (10 by default), and a signal that abandons it. */
+export interface ShipAskOptions {
+  readonly withinSeconds?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** One entry of a log: its value, rendered by the agent, or the bytes as stored, in base64, and why the agent could not render them. `seq` is the entry's number, a decimal string. */
+export type ShipLogEntry<E> = { readonly seq: string; readonly value: E } | { readonly seq: string; readonly undecoded: string; readonly why: string };
+
+/** Entries of a log. The ship samples the head after selecting the entries and before rendering them. More entries can arrive before the response. `hash` is base64 and `seq` is `"0"` for an empty log. */
+export interface ShipLogPage<E> {
+  readonly entries: readonly ShipLogEntry<E>[];
+  readonly head: { readonly seq: string; readonly hash: string };
+}
+
+/** The entries asked for are gone: the log now starts after entry `trimmed`. */
+export interface ShipTrimmed {
+  readonly trimmed: string;
+}
+
+/** A checkpoint: the state as of entry `seq`, rendered by the agent, or the bytes as stored, in base64, and why the agent could not render them. */
+export type ShipLogCheckpoint<S> = { readonly seq: string; readonly state: S } | { readonly seq: string; readonly undecoded: string; readonly why: string };
+
+/** What following a log gives: entries, or the checkpoint to carry on from when the entries asked for are gone. */
+export type ShipLogStep<E, S> = ShipLogPage<E> | { readonly checkpoint: ShipLogCheckpoint<S> };
 "#;
 
 /// Names JavaScript calls by itself on an object it is handed: `then` when it is awaited,

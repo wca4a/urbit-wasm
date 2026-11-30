@@ -687,6 +687,15 @@ impl prost_build::ServiceGenerator for Generator {
                 let _ = writeln!(out, "            }}");
                 let _ = writeln!(out, "        }}");
             }
+            // A served interface with a log renders its entries and a checkpoint's state as JSON
+            // for the owner (`ship_sdk::api::RENDER`), through an entry of its own that
+            // `typed_agent!` calls with the invocation it read; `read` never renders.
+            if let Some(log) = log {
+                let state = if stateful { format!("::core::option::Option::Some(::ship_sdk::api::__piece::<{}>)", from_inside(&log.input_type, 2)) } else { "::core::option::Option::None".to_string() };
+                let _ = writeln!(out, "        fn render(invocation: &::ship_sdk::api::Invocation, body: &[u8], json: bool) -> {result}<::std::vec::Vec<u8>, {fault}> {{");
+                let _ = writeln!(out, "            ::ship_sdk::api::__render(INTERFACE, invocation, body, json, ::ship_sdk::api::__piece::<{}>, {state})", from_inside(&log.output_type, 2));
+                let _ = writeln!(out, "        }}");
+            }
             let _ = writeln!(out, "        fn checkpoint() -> ::core::option::Option<::std::vec::Vec<u8>> {{");
             if stateful {
                 let _ = writeln!(out, "            <H as Checkpoint>::state().map(|state| ::ship_sdk::prost::Message::encode_to_vec(&state))");

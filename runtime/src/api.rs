@@ -484,6 +484,457 @@ pub(crate) fn door_call(runtime: &Runtime, ship: &str, agent: &str, interface: &
     }
 }
 
+// A log in JSON. The runtime reads no message types, so only the agent can write a log's entries
+// as JSON: the routes ask its `read` export, as the owner and under the log's interface, to
+// render them (`RENDER`, in the existing `Call` envelope), and place what it answers beside what
+// they hold themselves. Nothing here waits, and nothing here is kept.
+
+/// The method generated dispatch renders a log's entries and a checkpoint's state through
+/// (`ship_sdk::api::RENDER`). A proto method name cannot hold a `.`, so no method is named so.
+pub const RENDER: &str = "ship.render";
+
+/// What an entry is given as why, when it could not be rendered alone within the agent's limits.
+pub const BEYOND_LIMITS: &str = "could not be written as JSON within the agent's limits";
+
+/// What a route for a log answers when it cannot answer: a status and words of its own, or what
+/// the runtime said, which the server answers as its other routes do.
+pub(crate) enum Unanswered {
+    Answer(Answer),
+    Runtime(Error),
+}
+
+impl From<Error> for Unanswered {
+    fn from(error: Error) -> Self {
+        Unanswered::Runtime(error)
+    }
+}
+
+impl Unanswered {
+    fn text(status: u16, words: &str) -> Unanswered {
+        Unanswered::Answer(Answer::text(status, words))
+    }
+
+    /// The answer, or the runtime's error for the server to answer.
+    pub(crate) fn answered(self) -> Result<Answer, Error> {
+        match self {
+            Unanswered::Answer(answer) => Ok(answer),
+            Unanswered::Runtime(error) => Err(error),
+        }
+    }
+}
+
+/// The words of a 502 for a render answer that is not what was asked for.
+const NOT_RENDERED: &str = "the agent's answer to rendering its log is not what was asked for";
+
+/// Whether the agent describes the interface named and it has a log. 404 for no such agent, no
+/// description, no such interface, or an interface with no log; and the runtime's own errors (a
+/// name that is not valid among them).
+pub(crate) fn log_of(runtime: &Runtime, ship: &str, agent: &str, interface: &str) -> Result<(), Unanswered> {
+    check_target(agent, interface)?;
+    let description = match runtime.description(ship, agent) {
+        Ok(Some(description)) => description,
+        Ok(None) => return Err(Unanswered::text(404, "this agent does not describe its interfaces")),
+        Err(Error::UnknownAgent(_)) => return Err(Unanswered::text(404, "no such agent")),
+        Err(error) => return Err(error.into()),
+    };
+    let described = description.interface(interface).ok_or_else(|| Unanswered::text(404, "this agent describes no such interface"))?;
+    if !described.methods.values().any(|kind| *kind == MethodKind::Log) {
+        return Err(Unanswered::text(404, "this interface has no log"));
+    }
+    Ok(())
+}
+
+/// Why a render call gave no pieces, though the module answered as a renderer would: it failed
+/// on one of the agent's limits (the request or the reply too large, its fuel or its time used
+/// up), or it trapped (a decoded entry too large for its memory, among other things). Either way
+/// the batch is halved, and a single entry is given as `undecoded` with the words for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fell {
+    Limit,
+    Trap,
+}
+
+impl Fell {
+    /// What an entry that fell this way alone is given as why.
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Fell::Limit => BEYOND_LIMITS,
+            Fell::Trap => TRAPPED,
+        }
+    }
+}
+
+/// What an entry is given as why, when its render call trapped with it alone.
+pub const TRAPPED: &str = "the agent failed while writing it as JSON";
+
+/// How many pieces a `Rendered` holds, entries and state, read from its top-level fields without
+/// decoding them or allocating anything for a well-formed reply; `None` when its fields are not
+/// ones a `Rendered` can hold (a piece that is not length-delimited, a length past the end, a
+/// malformed field). Unknown fields are skipped exactly as prost skips them, groups included,
+/// with prost's own depth-bounded skipping (`skip_field`).
+pub(crate) fn count_pieces(mut bytes: &[u8]) -> Option<(usize, usize)> {
+    use ship_proto::prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
+    let (mut entries, mut states) = (0usize, 0usize);
+    while !bytes.is_empty() {
+        let (tag, wire) = decode_key(&mut bytes).ok()?;
+        match tag {
+            1 | 2 => {
+                if wire != WireType::LengthDelimited {
+                    return None;
+                }
+                let length = usize::try_from(decode_varint(&mut bytes).ok()?).ok()?;
+                bytes = bytes.get(length..)?;
+                if tag == 1 {
+                    entries += 1;
+                } else {
+                    states += 1;
+                }
+            }
+            _ => skip_field(wire, tag, &mut bytes, DecodeContext::default()).ok()?,
+        }
+    }
+    Some((entries, states))
+}
+
+/// A piece of a render, checked: the agent's JSON, checked to be UTF-8 JSON, or its words why not.
+pub(crate) enum Written {
+    Json(String),
+    Why(String),
+}
+
+/// A piece as the agent gave it, checked: `None` for one that is neither, or whose JSON is not
+/// UTF-8 JSON.
+fn checked(piece: ship_proto::Piece) -> Option<Written> {
+    use ship_proto::piece::Is;
+    match piece.is {
+        Some(Is::Json(json)) if is_json(json.as_bytes()) => Some(Written::Json(json)),
+        Some(Is::Why(why)) => Some(Written::Why(why)),
+        _ => None,
+    }
+}
+
+/// What one render call came to: the pieces, one for each entry asked and one for the state if
+/// it was asked (counted before they are decoded), every one of them checked before any is
+/// handed on, or why the module gave none (`Fell`), for the caller to halve. 501 for a module
+/// built before rendering; 502 for an answer that is not what was asked (a piece anywhere in it
+/// that is neither, or whose JSON is not JSON, among it); any other runtime error as it is.
+fn render_call(runtime: &Runtime, ship: &str, agent: &str, interface: &str, entries: &[&[u8]], state: Option<&[u8]>) -> Result<Result<(Vec<Written>, Option<Written>), Fell>, Unanswered> {
+    #[cfg(test)]
+    runtime.inner.note("render call", &format!("{agent}/{interface}"));
+    // The `Render` is encoded, and the copies of the payloads it was made of let go, before the
+    // `Call` around it is encoded.
+    let body = ship_proto::Render { entries: entries.iter().map(|entry| entry.to_vec()).collect(), state: state.map(<[u8]>::to_vec) }.encode_to_vec();
+    let call = Call { method: RENDER.into(), body, json: false }.encode_to_vec();
+    let reply = match runtime.read(ship, agent, interface, &call) {
+        Ok(reply) => reply,
+        Err(Error::Rejected(crate::Rejection::Limit(_) | crate::Rejection::OutOfFuel | crate::Rejection::Timeout)) => return Ok(Err(Fell::Limit)),
+        Err(Error::Rejected(crate::Rejection::Trap(_))) => return Ok(Err(Fell::Trap)),
+        Err(error) => return Err(error.into()),
+    };
+    drop(call);
+    let rendered = match CallReply::decode(&*reply).map(|reply| reply.result) {
+        Ok(Some(Replied::Body(body))) => {
+            // Never trusted for a count, and counted before anything of it is decoded: exactly one
+            // piece for each entry asked, and a state exactly when one was asked.
+            if count_pieces(&body) != Some((entries.len(), usize::from(state.is_some()))) {
+                return Err(Unanswered::text(502, NOT_RENDERED));
+            }
+            ship_proto::Rendered::decode(&*body).map_err(|_| Unanswered::text(502, NOT_RENDERED))?
+        }
+        // A module built before rendering answers as it answers any method it does not have.
+        Ok(Some(Replied::Fault(fault))) if fault.code == "ship.no-such-method" => {
+            return Err(Unanswered::text(501, "This agent's read export does not handle `ship.render` for this log."));
+        }
+        _ => return Err(Unanswered::text(502, NOT_RENDERED)),
+    };
+    // Every piece that came back is checked before any of them is accepted.
+    let pieces: Option<Vec<Written>> = rendered.entries.into_iter().map(checked).collect();
+    let state = match rendered.state {
+        None => Some(None),
+        Some(piece) => checked(piece).map(Some),
+    };
+    let (Some(pieces), Some(state)) = (pieces, state) else {
+        return Err(Unanswered::text(502, NOT_RENDERED));
+    };
+    Ok(Ok((pieces, state)))
+}
+
+/// Rendering stops, with the entries placed so far, once it has taken longer than this many
+/// times `max_event_millis` of wall clock, looked at before each render call but the first.
+pub const RENDER_TIME_FACTOR: u32 = 2;
+
+/// Whether rendering may make another call, `elapsed` after it began: until it has taken longer
+/// than `RENDER_TIME_FACTOR` times `max_event_millis`.
+pub(crate) fn time_left(elapsed: std::time::Duration, max_event_millis: u64) -> bool {
+    elapsed <= std::time::Duration::from_millis(max_event_millis.saturating_mul(u64::from(RENDER_TIME_FACTOR)))
+}
+
+/// An entry is not added to an answer that already holds one when its text as written would take
+/// the entries' text past this many times the request's `max_bytes`; rendering stops there.
+pub const RENDER_SIZE_FACTOR: usize = 4;
+
+/// Render `count` entries in batches, in order, handing each entry's piece, or why its call fell
+/// when it was alone, to `place`, which adds the entry and says so, or says it did not fit, and
+/// then rendering stops there. The first call carries one entry; while calls succeed the next
+/// carries twice the last; a call that falls (`Err`: a limit, or a trap) is tried again with half
+/// as many, and no later batch is larger than that half; a single entry whose call falls is placed
+/// with why it fell. Before every call but the first, `more()` is asked, and rendering stops when
+/// it says no. Returns how many entries were placed: a prefix, never empty when there were
+/// entries and `place` takes the first.
+///
+/// The bound on calls: each call that succeeds, or falls with one entry, places at least one
+/// entry (or is the last), so there are at most `count` of those; each that falls with more than
+/// one at least halves the largest batch from then on, so there are at most `floor(log2(count))` of
+/// those. So at most `count + floor(log2(count))` calls, and `ceil(log2(count + 1))` when every call
+/// fits.
+pub(crate) fn render_batches<P, W: Copy, E>(
+    count: usize,
+    mut call: impl FnMut(std::ops::Range<usize>) -> Result<Result<Vec<P>, W>, E>,
+    mut place: impl FnMut(usize, Result<P, W>) -> Result<bool, E>,
+    mut more: impl FnMut() -> bool,
+) -> Result<usize, E> {
+    let (mut next, mut batch, mut largest) = (0, 1, count.max(1));
+    while next < count {
+        if next > 0 && !more() {
+            break;
+        }
+        let size = batch.min(largest).min(count - next);
+        match call(next..next + size)? {
+            Ok(pieces) => {
+                for piece in pieces {
+                    if !place(next, Ok(piece))? {
+                        return Ok(next);
+                    }
+                    next += 1;
+                }
+                batch = size.saturating_mul(2);
+            }
+            Err(why) if size == 1 => {
+                if !place(next, Err(why))? {
+                    return Ok(next);
+                }
+                next += 1;
+                batch = 1;
+            }
+            Err(_) => {
+                largest = size / 2;
+                batch = largest;
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// Bytes as base64 with padding, the standard alphabet, as proto3 JSON writes `bytes`.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(base64_len(bytes.len()));
+    base64_into(&mut out, bytes);
+    out
+}
+
+/// How many characters `base64` writes for `n` bytes.
+fn base64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+/// `base64`, written straight onto the end of `out`.
+fn base64_into(out: &mut String, bytes: &[u8]) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+}
+
+/// A JSON string holding `text`, written by `serde_json`.
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// One entry or the state, ready to be written: the agent's JSON (checked already), or why the
+/// stored bytes are not that, as a JSON string, the words cut to at most 200 bytes at a character
+/// boundary with control characters made spaces (`store::fault_message`, the rule a fault's message
+/// has) before they are written. An `Err` is an entry whose render call fell with it alone.
+enum Ready {
+    Json(String),
+    Undecoded(String),
+}
+
+fn ready(piece: Result<Written, Fell>) -> Ready {
+    match piece {
+        Ok(Written::Json(json)) => Ready::Json(json),
+        Ok(Written::Why(why)) => Ready::Undecoded(json_string(&crate::store::fault_message(&why))),
+        Err(fell) => Ready::Undecoded(json_string(fell.why())),
+    }
+}
+
+/// How many bytes `place` writes for an entry, worked out before anything of it is written.
+fn placed_len(seq: u64, name: &str, bytes: &[u8], piece: &Ready) -> usize {
+    let fixed = "{\"seq\":\"".len() + seq.to_string().len() + "\"".len() + "}".len();
+    fixed
+        + match piece {
+            Ready::Json(json) => ",\"".len() + name.len() + "\":".len() + json.len(),
+            Ready::Undecoded(why) => ",\"undecoded\":\"".len() + base64_len(bytes.len()) + "\",\"why\":".len() + why.len(),
+        }
+}
+
+/// One entry or the state, as the route writes it: `"seq":"N"`, then `"value":` (or `"state":`)
+/// and the agent's JSON; or the stored bytes as base64, written straight onto `out`, and why they
+/// are not that. The route writes `seq`, `undecoded` and the wrapper itself from what it holds;
+/// from the agent it takes only the piece's JSON or words.
+fn place(out: &mut String, seq: u64, name: &str, bytes: &[u8], piece: &Ready) {
+    out.push_str("{\"seq\":\"");
+    out.push_str(&seq.to_string());
+    out.push('"');
+    match piece {
+        Ready::Json(json) => {
+            out.push_str(",\"");
+            out.push_str(name);
+            out.push_str("\":");
+            out.push_str(json);
+        }
+        Ready::Undecoded(why) => {
+            out.push_str(",\"undecoded\":\"");
+            base64_into(out, bytes);
+            out.push_str("\",\"why\":");
+            out.push_str(why);
+        }
+    }
+    out.push('}');
+}
+
+/// The JSON answer a route for a log gives, from what it wrote.
+fn json_answer(status: u16, body: String) -> Answer {
+    Answer { status, kind: "application/json", body: body.into_bytes() }
+}
+
+/// What a trimmed log is answered with: 410, and the entry the log now starts after.
+fn trimmed(base: u64) -> Answer {
+    json_answer(410, format!("{{\"base\":\"{base}\"}}"))
+}
+
+/// `GET /agents/<agent>/api/<interface>/log/entries`, once any wait is over: the entries after
+/// `after`, chosen by `max_bytes` exactly as `GET /logs/<agent>/<log>/entries` chooses them,
+/// rendered by the agent in growing batches (`render_batches`) until all are placed or the time
+/// or size budget is spent (then the prefix placed), and the head read after them. `stopping` is
+/// the shutdown check: the worker checks shutdown before submitting each render. A submitted
+/// render can wait for the ship's slot and run during shutdown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn door_log_entries(runtime: &Runtime, ship: &str, agent: &str, interface: &str, after: u64, max_bytes: usize, stopping: &dyn Fn() -> bool) -> Result<Answer, Error> {
+    log_entries_json(runtime, ship, agent, interface, after, max_bytes, stopping).or_else(Unanswered::answered)
+}
+
+fn log_entries_json(runtime: &Runtime, ship: &str, agent: &str, interface: &str, after: u64, max_bytes: usize, stopping: &dyn Fn() -> bool) -> Result<Answer, Unanswered> {
+    let signed = match runtime.log_entries(ship, agent, interface, after, max_bytes) {
+        Ok(signed) => signed,
+        Err(Error::LogTrimmed(base)) => return Ok(trimmed(base)),
+        Err(error) => return Err(error.into()),
+    };
+    // Read after the entries, so it is never older than they are.
+    let head = runtime.log_head(ship, agent, interface)?;
+    let mut entries = Vec::with_capacity(signed.len());
+    for entry in signed {
+        let body = ship_proto::EntryBody::decode(&*entry.body).map_err(|_| Error::BadShipFile("a log entry does not decode".into()))?;
+        entries.push((body.seq, body.payload));
+    }
+    #[cfg(test)]
+    runtime.inner.gates.pass("log json read");
+    let max_event_millis = runtime.inner.cfg.max_event_millis;
+    let size_budget = max_bytes.saturating_mul(RENDER_SIZE_FACTOR);
+    let started = std::time::Instant::now();
+    // Each entry as it will go out, staged on its own until the page is made, once, at its size.
+    let mut staged: Vec<String> = Vec::new();
+    // The bytes the entries' text takes, commas included.
+    let written = std::cell::Cell::new(0usize);
+    render_batches(
+        entries.len(),
+        |range| {
+            if stopping() {
+                return Err(Unanswered::text(503, "this server is stopping"));
+            }
+            let asked: Vec<&[u8]> = entries[range].iter().map(|(_, payload)| payload.as_slice()).collect();
+            Ok(render_call(runtime, ship, agent, interface, &asked, None)?.map(|(pieces, _)| pieces))
+        },
+        |i, piece| {
+            // The entry measured as it will go out before anything of it is written: once the
+            // answer holds one, an entry that would take it past the size budget is not added.
+            let (seq, payload) = &entries[i];
+            let piece = ready(piece);
+            let length = usize::from(i > 0) + placed_len(*seq, "value", payload, &piece);
+            if i > 0 && written.get().saturating_add(length) > size_budget {
+                return Ok(false);
+            }
+            let mut text = String::with_capacity(length);
+            if i > 0 {
+                text.push(',');
+            }
+            place(&mut text, *seq, "value", payload, &piece);
+            debug_assert_eq!(text.len(), length);
+            written.set(written.get() + length);
+            staged.push(text);
+            Ok(true)
+        },
+        // No further call once the time budget, or the size budget, is spent.
+        || time_left(started.elapsed(), max_event_millis) && written.get() < size_budget,
+    )?;
+    let (seq, hash) = head.map_or((0, Vec::new()), |(seq, hash)| (seq, hash.to_vec()));
+    let close = format!("],\"head\":{{\"seq\":\"{seq}\",\"hash\":\"{}\"}}}}", base64(&hash));
+    let open = "{\"entries\":[";
+    let mut out = String::with_capacity(open.len() + written.get() + close.len());
+    out.push_str(open);
+    for text in staged {
+        out.push_str(&text);
+    }
+    out.push_str(&close);
+    Ok(json_answer(200, out))
+}
+
+/// `GET /agents/<agent>/api/<interface>/log/checkpoint`: the log's newest checkpoint, its state
+/// rendered by the agent in one call, or 200 with the JSON value `null` when there is none.
+/// `stopping` is the shutdown check: the worker checks shutdown before submitting each render. A
+/// submitted render can wait for the ship's slot and run during shutdown.
+pub(crate) fn door_log_checkpoint(runtime: &Runtime, ship: &str, agent: &str, interface: &str, stopping: &dyn Fn() -> bool) -> Result<Answer, Error> {
+    log_checkpoint_json(runtime, ship, agent, interface, stopping).or_else(Unanswered::answered)
+}
+
+fn log_checkpoint_json(runtime: &Runtime, ship: &str, agent: &str, interface: &str, stopping: &dyn Fn() -> bool) -> Result<Answer, Unanswered> {
+    let Some(signed) = runtime.log_checkpoint(ship, agent, interface)? else { return Ok(json_answer(200, "null".into())) };
+    let body = ship_proto::CheckpointBody::decode(&*signed.body).map_err(|_| Error::BadShipFile("a checkpoint does not decode".into()))?;
+    #[cfg(test)]
+    runtime.inner.gates.pass("checkpoint json read");
+    if stopping() {
+        return Err(Unanswered::text(503, "this server is stopping"));
+    }
+    let piece = match render_call(runtime, ship, agent, interface, &[], Some(&body.state))? {
+        Ok((_, Some(state))) => Ok(state),
+        // Counted already: a state was asked, so one came.
+        Ok((_, None)) => return Err(Unanswered::text(502, NOT_RENDERED)),
+        Err(fell) => Err(fell),
+    };
+    let piece = ready(piece);
+    let mut out = String::with_capacity(placed_len(body.seq, "state", &body.state, &piece));
+    place(&mut out, body.seq, "state", &body.state, &piece);
+    Ok(json_answer(200, out))
+}
+
+/// A JSON question's reply from another ship, unwrapped: the `CallReply`'s body, checked to be
+/// UTF-8 JSON, is 200; its fault is `{"code","message"}` with the door's status for its code;
+/// anything else (not a `CallReply`, neither, or a body that is not JSON) is 502, said to be so
+/// (`Some(())`), so that the route can name it.
+pub(crate) fn ask_reply_json(reply: &[u8]) -> (Answer, Option<()>) {
+    match CallReply::decode(reply).map(|reply| reply.result) {
+        Ok(Some(Replied::Body(body))) if is_json(&body) => (Answer { status: 200, kind: "application/json", body }, None),
+        Ok(Some(Replied::Fault(fault))) => {
+            let body = serde_json::to_vec(&serde_json::json!({ "code": fault.code, "message": fault.message })).unwrap_or_default();
+            (Answer { status: fault_status(&fault.code), kind: "application/json", body }, None)
+        }
+        _ => (Answer::text(502, "the other ship's answer is not what a JSON question answers"), Some(())),
+    }
+}
+
 #[cfg(test)]
 #[path = "api_tests.rs"]
 mod tests;

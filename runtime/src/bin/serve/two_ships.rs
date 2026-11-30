@@ -3,10 +3,11 @@
 //! over HTTP, the way an app would. It shows the two ships finding each other by name, trading
 //! messages, one opening a file the other holds once it is allowed to, opening it again with the
 //! other ship off, and the two finding each other again after that ship comes back at a new
-//! address. Then two steps more with the guestbook, a typed agent: its owner's device calls it
+//! address. Then three steps more with the guestbook, a typed agent: its owner's device calls it
 //! with JSON, and it puts a typed question to the guestbook on the other ship. In each, a command
 //! is turned down on purpose, and its reason comes back: at the JSON door, and on a receipt from
-//! the other ship.
+//! the other ship. In the last, the owner's device reads the guestbook's log as JSON, and puts a
+//! question in JSON to the guestbook on the other ship itself.
 //!
 //! Everything it prints is for someone who is not a developer. The words it reads back from
 //! the programs it starts are in `said`, beside the code in `serve` that prints them.
@@ -47,7 +48,7 @@ const STEPS: usize = 8;
 
 /// How many steps with the guestbook come after those, numbered on their own so that the steps
 /// before them read as they always have.
-const GUESTBOOK_STEPS: usize = 2;
+const GUESTBOOK_STEPS: usize = 3;
 
 /// How many lines each program's output keeps, to show when a step fails.
 const KEPT_LINES: usize = 2000;
@@ -566,6 +567,50 @@ impl Device {
         println!("  Its answer ({status}, {kind}):");
         println!("    {words}");
         Ok(value)
+    }
+
+    /// A GET of one of the JSON routes, as the owner: the answer's status, its media type as it
+    /// said it, and its words.
+    fn get_json(&self, path: &str) -> Done<(u16, String, String)> {
+        let said = match self.get(path)? {
+            Ok(answer) => {
+                let (status, kind) = (answer.status(), answer.header("Content-Type").unwrap_or_default().to_string());
+                let mut body = Vec::new();
+                answer.into_reader().take(1 << 20).read_to_end(&mut body).map(|_| (status, kind, String::from_utf8_lossy(&body).into_owned())).map_err(|e| e.to_string())
+            }
+            Err(ureq::Error::Status(status, answer)) => {
+                let kind = answer.header("Content-Type").unwrap_or_default().to_string();
+                Ok((status, kind, answer.into_string().unwrap_or_default()))
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        if STOPPING.load(Ordering::SeqCst) {
+            return Err(Stop::Interrupted);
+        }
+        said.or_else(|why| failed(format!("{} could not be asked for {path}: {why}", self.ship)))
+    }
+
+    /// Through this ship, put a question in JSON to a described interface of an agent on the
+    /// other ship, as its owner: the answer's status, its media type as it said it, and its words.
+    fn ask_json(&self, other: &str, agent: &str, interface: &str, method: &str, json: &str) -> Done<(u16, String, String)> {
+        let request = self.limit(self.agent.post(&format!("{}/ask/{}/{agent}/api/{interface}/{method}?within=10", self.base, bare(other))))?;
+        let answer = request.set("Authorization", &self.auth()).set("Content-Type", "application/json").send_bytes(json.as_bytes());
+        let said = match answer {
+            Ok(answer) => {
+                let (status, kind) = (answer.status(), answer.header("Content-Type").unwrap_or_default().to_string());
+                let mut body = Vec::new();
+                answer.into_reader().take(1 << 20).read_to_end(&mut body).map(|_| (status, kind, String::from_utf8_lossy(&body).into_owned())).map_err(|e| e.to_string())
+            }
+            Err(ureq::Error::Status(status, answer)) => {
+                let kind = answer.header("Content-Type").unwrap_or_default().to_string();
+                Ok((status, kind, answer.into_string().unwrap_or_default()))
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        if STOPPING.load(Ordering::SeqCst) {
+            return Err(Stop::Interrupted);
+        }
+        said.or_else(|why| failed(format!("{} could not be asked to put the question: {why}", self.ship)))
     }
 
     /// Sign this device out, so that runs do not pile up devices on the ship. Ctrl-C is looked
@@ -1159,7 +1204,7 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
     println!("  The receipt came back after {}, saying the command ran, with its reply: \"{reply}\".", seconds(started.elapsed()));
 
     println!();
-    println!("Two steps more, with the guestbook: an agent whose interfaces are written down once, in a");
+    println!("Three steps more, with the guestbook: an agent whose interfaces are written down once, in a");
     println!("proto file. The proto file defines the handler signatures, the typed calls, and how the");
     println!("guestbook reads and writes JSON. Each ship was given it in step 1, after its two agents and before it");
     println!("started, under the name \"book\".");
@@ -1259,6 +1304,49 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
         return failed(format!("the guestbook on {SECOND} held {theirs_held} signatures before it refused the command and {theirs_after} after"));
     }
     println!("  Nothing of the refused command was kept on {SECOND}: its guestbook still holds {}.", signatures(theirs_held));
+
+    begin(step, &format!("{FIRST}'s owner reads the guestbook's log as JSON, and asks the guestbook on {SECOND} a question in JSON."));
+    first_device.until(Instant::now() + LIMIT);
+    // The newest entry of the log, the signature made two steps ago: the agent itself renders it
+    // as JSON, since only the agent knows the log's message type.
+    let head = first_device.head("book", "guestbook")?;
+    let path = format!("/agents/book/api/guestbook/log/entries?after={}", head.saturating_sub(1));
+    println!("  Asked of {FIRST} as GET {path}:");
+    let (status, kind, words) = first_device.get_json(&path)?;
+    let page: serde_json::Value = serde_json::from_str(&words).unwrap_or_default();
+    let newest = &page["entries"][0];
+    if status != 200 || kind != "application/json" || newest["seq"].as_str() != Some(head.to_string().as_str()) || newest["value"]["name"].as_str() != Some(name.as_str()) {
+        return failed(format!("the guestbook's log on {FIRST} was read for its entry {head}, the signature made two steps ago, and the answer was {status} ({kind}), {}", words.trim()));
+    }
+    println!("  Its answer ({status}, {kind}):");
+    println!("    {words}");
+    println!("  The entry is the signature made two steps ago, written as JSON by the guestbook itself.");
+    let started = Instant::now();
+    first_device.until(started + LIMIT);
+    let question = format!(r#"{{"number": "{theirs_number}"}}"#);
+    println!("  Sent through {FIRST} to the guestbook on {SECOND} as POST /ask/{}/book/api/guestbook/Get:", bare(SECOND));
+    println!("    {question}");
+    let (status, kind, words) = first_device.ask_json(SECOND, "book", "guestbook", "Get", &question)?;
+    let got: serde_json::Value = serde_json::from_str(&words).unwrap_or_default();
+    if status != 200 || kind != "application/json" || got["name"].as_str() != Some(theirs.as_str()) {
+        return failed(format!("the guestbook on {SECOND} was asked in JSON for its signature {theirs_number}, and the answer was {status} ({kind}), {}", words.trim()));
+    }
+    println!("  Answered after {}, in JSON written by the guestbook on {SECOND} ({status}, {kind}):", seconds(started.elapsed()));
+    println!("    {words}");
+    println!("  Only a question can be put this way. A command, Sign, is turned down there without running:");
+    let theirs_held = second_device.signatures("book")?;
+    let (status, kind, words) = first_device.ask_json(SECOND, "book", "guestbook", "Sign", r#"{"signature": {"name": "from afar"}}"#)?;
+    let refused: serde_json::Value = serde_json::from_str(&words).unwrap_or_default();
+    if status != 409 || kind != "application/json" || refused["code"].as_str() != Some("ship.wrong-kind") {
+        return failed(format!("the guestbook on {SECOND} was sent a command as a question, and answered {status} ({kind}), {}", words.trim()));
+    }
+    println!("  Its answer ({status}, {kind}):");
+    println!("    {words}");
+    let theirs_after = second_device.signatures("book")?;
+    if theirs_after != theirs_held {
+        return failed(format!("the guestbook on {SECOND} held {theirs_held} signatures before the command it turned down and {theirs_after} after"));
+    }
+    println!("  The guestbook on {SECOND} still holds {}: the command did not run.", signatures(theirs_held));
     first_device.sign_out();
     second_device.sign_out();
 
@@ -1280,6 +1368,8 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
     println!("  on {FIRST}, and put a typed question to the guestbook on {SECOND}, whose answer it decoded.");
     println!("  Commands the guestbook turned down came back with their reasons, at the JSON door and on a");
     println!("  receipt from {SECOND}, and nothing they did was kept.");
+    println!("  The guestbook's log was read as JSON, which the guestbook itself wrote, and a question in");
+    println!("  JSON went to the guestbook on {SECOND} and was answered; a command sent that way did not run.");
     println!("What it does not show: these are three programs on one machine, talking over this");
     println!("machine's own loopback address. It does not show two machines, a real home router,");
     println!("the relay carrying anything (nothing on one machine needs it), or real Urbit ID.");

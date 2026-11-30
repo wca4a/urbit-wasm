@@ -5311,6 +5311,15 @@ async fn carry_messages(shared: &Arc<Shared>, ship: &str, peer: &str) -> Carried
     Carried::All
 }
 
+/// For tests: hold every place among the requests this runtime may send, so that a question
+/// asked meanwhile is told this runtime is too busy (`AskError::Busy`).
+#[cfg(test)]
+impl Network {
+    pub(crate) fn hold_every_request(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.shared.asking.clone().try_acquire_many_owned(self.shared.cfg.max_requests as u32).expect("every request place free")
+    }
+}
+
 /// Ships behind pretend home routers, which need the crate's own way of giving a network a
 /// socket.
 #[cfg(test)]
