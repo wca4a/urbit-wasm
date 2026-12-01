@@ -26,6 +26,16 @@
 //!
 //! It needs `protoc`, the Protocol Buffers compiler, on the path (or named by `PROTOC`), as the
 //! rest of this workspace does.
+//!
+//! `Page` packs a directory of web files into an app's page, for `ship_sdk::include_page!` to
+//! embed, from the same build script:
+//!
+//! ```no_run
+//! fn main() -> std::io::Result<()> {
+//!     ship_sdk_build::Api::new().serve("api/guestbook.proto").compile()?;
+//!     ship_sdk_build::Page::new("page").compile()
+//! }
+//! ```
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,6 +52,9 @@ pub use ship_proto::interface_of_service;
 
 mod well_known;
 use well_known::check_well_known;
+
+mod page;
+pub use page::Page;
 
 /// The name of the custom section the description goes in, in the agent's module.
 pub const SECTION: &str = "ship.api.v1";

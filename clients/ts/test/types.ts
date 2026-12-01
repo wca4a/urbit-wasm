@@ -1,7 +1,7 @@
 // Type checks of the generated client, run by the tests with the pinned TypeScript: what must
 // compile, and, on each line marked `@ts-expect-error`, what must not. A marked line that
 // compiles makes the check fail.
-import { Ship, type ShipErrorKind, type SignedIn, type OtherShip } from "../ship.ts";
+import { Ship, mayAskAgain, type ShipError, type ShipFault, type ShipErrorKind, type SignedIn, type OtherShip, type PageShip } from "../ship.ts";
 import { guestbook, guestbookOn, visits, visitsOn, type Signature, type Mood, type GuestbookEntry, type GuestbookState, type VisitsState, type VisitsEntry, type ShipLogEntry, type ShipCaller, INTERFACES } from "../generated/guestbook.ts";
 import { api, command, files, kit, type Everything, type EverythingInput, type Name } from "../generated/kit.ts";
 
@@ -14,6 +14,11 @@ const other: OtherShip = ship.at("nec");
 const bookThere = guestbookOn(other, "book");
 
 export async function compiles(): Promise<void> {
+  // A page's ship takes the generated clients as a Ship does, and can leave.
+  const fromPage = guestbook(Ship.here({ origin: "https://book-0-zod.example.net" }));
+  await fromPage.sign({ signature: { name: "from a page" } });
+  for await (const step of fromPage.log.follow()) void step;
+  await Ship.here().leave();
   // 64-bit integers go in as a string or a bigint, and come out as a string.
   const signed = await book.sign({ signature: { name: "a", number: 1n, signedAt: "2", scores: { chess: "3", go: -1n } } });
   const number: string = signed.number;
@@ -130,6 +135,19 @@ export async function doesNotCompile(): Promise<void> {
   guestbook({ call: async () => undefined } as ShipCaller);
   // @ts-expect-error what another ship gives asks questions; it calls nothing on this ship
   guestbook(other);
+  // A page's ship has no way to another ship, signs nothing out but itself, and is not a Ship.
+  const page: PageShip = Ship.here({ origin: "https://book-0-zod.example.net" });
+  // @ts-expect-error a page reaches other ships only through its own agent
+  page.at("nec");
+  // @ts-expect-error a page does not sign the device out
+  await page.signOut();
+  // @ts-expect-error a token Ship has no leave
+  await ship.leave();
+  // @ts-expect-error what Ship.here gives is not a Ship
+  const notShip: Ship = Ship.here();
+  // @ts-expect-error what another ship gives is no page's ship
+  const notPage: PageShip = other;
+  void [notShip, notPage];
   const oneEntry = {} as ShipLogEntry<GuestbookEntry>;
   if ("value" in oneEntry) {
     // @ts-expect-error an entry's value is the log's type
@@ -137,4 +155,14 @@ export async function doesNotCompile(): Promise<void> {
     void notEntry;
   }
   void [wrong, age, state];
+}
+
+// `mayAskAgain` says nothing of the type: a ShipError that may not be asked again (a 401, say)
+// is still a ShipError, which has no code.
+export function afterMayAskAgain(error: ShipError | ShipFault): string {
+  if (!mayAskAgain(error)) {
+    // @ts-expect-error the error may still be a ShipError, which has no code
+    return error.code;
+  }
+  return "";
 }

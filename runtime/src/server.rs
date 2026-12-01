@@ -11,6 +11,12 @@
 //! provides TLS, limits how fast one caller may ask, and may map a hostname to a ship (see
 //! `ServerConfig::ship_host_suffix`). Every ship served on one origin trusts every page on that
 //! origin, so nothing that is not the server's own should ever be served there.
+//!
+//! An app's own web page is never served on a ship's origin. With a host suffix, each agent
+//! that carries a page has an address of its own, `<agent>-0-<ship><suffix>`, which a browser
+//! keeps apart from the ship's and from every other app's. There the server serves that page's
+//! files under a strict policy and a narrow door to that one agent, to a browser holding a
+//! session made for that agent from a one-time code on the ship's own page (see `app_route`).
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -29,6 +35,7 @@ use ship_proto::{
 
 use crate::api;
 use crate::files::{self, FileError, CHUNK};
+use crate::page;
 use crate::kept::{Opened, SaveFailed};
 use crate::remote::Failed;
 use crate::{canonical_ship, check_agent_name, check_target, lock, AskError, Error, Position, Rejection, Runtime};
@@ -39,7 +46,10 @@ pub struct ServerConfig {
     pub addr: String,
     /// With `Some(".example.net")`, a request for host `zod.example.net` is for ship `zod`, and
     /// paths start at the ship. Without it, or for any other host, the ship is named in the
-    /// path: `/ships/zod/...`. It must start with a dot.
+    /// path: `/ships/zod/...`. It must start with a dot. A suffix of only letters, digits, dots
+    /// and dashes also gives each app with a page an address of its own,
+    /// `book-0-zod.example.net` for the agent `book` on `zod` (see `app_route`); without one there
+    /// are no pages.
     pub ship_host_suffix: Option<String>,
     /// Threads handling requests. A request that waits for a log to grow holds one, so at most
     /// half of them may be waiting at once; the rest are answered straight away. Connections
@@ -264,8 +274,16 @@ impl Reply {
     }
 
     fn html(status: u16, page: String) -> Reply {
+        Reply::html_forms(status, page, &[])
+    }
+
+    /// A page of the server's own whose forms may also be sent to these origins (each built
+    /// from checked names, never from the request): the policy of `html`, with them after
+    /// `'self'` in its `form-action`, and exactly that policy when there are none.
+    fn html_forms(status: u16, page: String, origins: &[&str]) -> Reply {
+        let forms: String = origins.iter().map(|origin| format!(" {origin}")).collect();
         Reply::new(status, "text/html; charset=utf-8", page.into_bytes())
-            .with("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+            .with("Content-Security-Policy", format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'{forms}; frame-ancestors 'none'"))
             .with("Referrer-Policy", REFERRER_POLICY)
     }
 
@@ -519,6 +537,22 @@ fn read_request(shared: &Shared, stream: &mut TcpStream, deadline: Instant, head
         headers.push((name.to_string(), value.trim_matches([' ', '\t']).to_string()));
     }
     let mut request = Request { method: method.to_string(), url: url.to_string(), headers, body: Vec::new() };
+    // From here the host is known. A refusal of a request to an app's address carries the app's
+    // headers, as every answer there does; refusals made before, because the head itself breaks
+    // its limits (too large, too many fields, not text), are made before the host is looked at
+    // and carry the server's fixed words alone. Where there are pages, one `Host` that is not a
+    // host name with a good port is refused here, before any other refusal that depends on the
+    // fields after it, before any `100 Continue` and before any body is waited for. Without pages
+    // `place` never says `BadHost`, and the order below is the base's.
+    let placed = if request.count("Host") == 1 { place(shared, request.header("Host"), "/") } else { None };
+    if matches!(placed, Some(Place::BadHost)) {
+        return refuse(400, BAD_HOST);
+    }
+    let at_app = matches!(placed, Some(Place::App(_)));
+    let refuse = |status: u16, why: &str| {
+        let reply = Reply::text(status, why);
+        Err(Some(if at_app { with_page_headers(reply) } else { reply }))
+    };
 
     // A body is taken only when the request says exactly how long it is, once. Anything else
     // leaves room for two readers to disagree about where the request ends.
@@ -617,6 +651,439 @@ fn locate(cfg: &ServerConfig, host: Option<&str>, path: &str) -> Option<(String,
     Some((ship, root, rest))
 }
 
+/// The words for a `Host` that is not a host name with a good port, where there are pages.
+const BAD_HOST: &str = "the request's host is not a host name with a port of 1 to 65535";
+
+/// Where a request is for: a ship (as `locate` finds it), an app's own address, an address that
+/// looks like an app's and is none this server has, or (where there are pages) a `Host` whose
+/// port is not one.
+enum Place {
+    Ship { ship: String, root: String, rest: String },
+    App(App),
+    Unknown,
+    BadHost,
+}
+
+/// An app's own address, as the server read it: the agent and the ship, both checked names, and
+/// the port the request named (a number, checked, never the text it came as).
+struct App {
+    agent: String,
+    ship: String,
+    port: Option<u16>,
+    /// The host suffix, in lower case, as configured.
+    suffix: String,
+    /// `https` when the server is reached through TLS (`secure_cookies`), else `http`.
+    scheme: &'static str,
+}
+
+impl App {
+    /// The origin of the ship's own page, built the same way: `http://zod.localhost:8080`.
+    fn ship_origin(&self) -> String {
+        origin_of(self.scheme, &self.ship, &self.suffix, self.port)
+    }
+}
+
+/// An origin from a checked label, the configured suffix and a checked port.
+fn origin_of(scheme: &str, label: &str, suffix: &str, port: Option<u16>) -> String {
+    let port = port.map(|port| format!(":{port}")).unwrap_or_default();
+    format!("{scheme}://{label}{suffix}{port}")
+}
+
+/// The host suffix in lower case when the server has apps' pages: a suffix is configured and is
+/// only letters, digits, dots and dashes after its first dot, so that every origin built with it
+/// is a plain host name. `None` otherwise, and then the server is as it was before pages.
+fn page_suffix(cfg: &ServerConfig) -> Option<String> {
+    let suffix = cfg.ship_host_suffix.as_deref()?;
+    let plain = suffix.len() >= 2 && suffix.starts_with('.') && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    plain.then(|| suffix.to_ascii_lowercase())
+}
+
+/// A `Host` header split, strictly, into its name (in lower case) and its port, once: the port,
+/// if there is one, is 1 to 5 digits making a number from 1 to 65535; an IPv6 address is in
+/// brackets. `None` for anything else (an empty port, letters, too many digits, a stray bracket).
+fn split_host(host: &str) -> Option<(String, Option<u16>)> {
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':')?),
+        };
+        (format!("[{inside}]"), port)
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) => (name.to_string(), Some(port)),
+            None => (host.to_string(), None),
+        }
+    };
+    if name.is_empty() || name.contains([':', '[', ']']) && !name.starts_with('[') {
+        return None;
+    }
+    let port = match port {
+        None => None,
+        Some(digits) if (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) => Some(digits.parse::<u32>().ok().filter(|port| (1..=65535).contains(port))? as u16),
+        Some(_) => return None,
+    };
+    Some((name.to_ascii_lowercase(), port))
+}
+
+/// The port a `Host` header names, as a number (`split_host`): `Some(None)` when it names none,
+/// `None` when it is not a well-formed host.
+fn port_of(host: &str) -> Option<Option<u16>> {
+    split_host(host).map(|(_, port)| port)
+}
+
+/// Which ship, or which app, a request is for. Without pages (`page_suffix`), exactly `locate`,
+/// as before pages. With them, the `Host` is first split strictly (`split_host`): one that is not
+/// well formed is `BadHost`, refused, and never reaches the paths of a ship. Then a host whose label
+/// (the name without the suffix) holds a digit is an app's address or nothing: it is `App` when
+/// the label reads as an app's (`page::parse_app_label`: split at the last `-0-`) for a ship this
+/// server holds, and `Unknown` (refused) otherwise. No ship's name holds a digit and every app's
+/// label does, so the two kinds of address never meet. Every other host is `locate`'s.
+fn place(shared: &Shared, host: Option<&str>, path: &str) -> Option<Place> {
+    if let (Some(host), Some(suffix)) = (host, page_suffix(&shared.cfg)) {
+        let Some((name, port)) = split_host(host) else { return Some(Place::BadHost) };
+        if let Some(label) = name.strip_suffix(suffix.as_str()) {
+            if label.bytes().any(|b| b.is_ascii_digit()) {
+                return Some(app_of(shared, label, port, suffix).map_or(Place::Unknown, Place::App));
+            }
+        }
+    }
+    locate(&shared.cfg, host, path).map(|(ship, root, rest)| Place::Ship { ship, root, rest })
+}
+
+/// The app a label names, if it is one for a ship this server holds (see `place`).
+fn app_of(shared: &Shared, label: &str, port: Option<u16>, suffix: String) -> Option<App> {
+    let (agent, ship) = page::parse_app_label(label)?;
+    if !page::app_host_fits(label, &suffix) || !shared.runtime.holds(ship) {
+        return None;
+    }
+    let scheme = if shared.cfg.secure_cookies { "https" } else { "http" };
+    Some(App { agent: agent.to_string(), ship: ship.to_string(), port, suffix, scheme })
+}
+
+/// One app with a page as the ship's own page lists it: its name, and how it is offered.
+struct AppLink {
+    agent: String,
+    open: Offer,
+}
+
+/// What the ship's own page offers for an app it lists.
+enum Offer {
+    /// Its origin and a code that opens it once for the device the page is for.
+    Open(String, String),
+    /// No code could be made just now (its page cannot be read, the ship has no room for the
+    /// code, or it is not listed as having a page any more): a sentence says so.
+    NotNow,
+    /// Its address's label would begin `xn--`, so it has none: a sentence says so, and no form.
+    NoAddress,
+}
+
+/// The apps with pages on `ship`, for the ship's own page shown to `device` at the host the
+/// request named, each with a fresh code made for it in one transaction, or why not. Nothing goes
+/// wrong for the ship's page itself: an app whose code cannot be made is shown without its button,
+/// and when the apps cannot be listed at all, none is shown and a sentence says so (the second
+/// value).
+fn app_links(shared: &Shared, ship: &str, suffix: &str, device: &Device, host: Option<&str>) -> (Vec<AppLink>, bool) {
+    let Some(port) = host.and_then(port_of) else { return (Vec::new(), false) };
+    let Ok(listed) = shared.runtime.page_listing_under(ship, suffix) else { return (Vec::new(), true) };
+    let open: Vec<String> = listed.iter().filter(|(_, how)| *how == page::Listed::Open).map(|(agent, _)| agent.clone()).collect();
+    let codes = shared.runtime.page_codes_under(ship, device.id, &open, suffix, std::time::Duration::from_millis(page::CODE_MILLIS)).unwrap_or_else(|_| vec![None; open.len()]);
+    let mut issued: std::collections::HashMap<String, String> = open.into_iter().zip(codes).filter_map(|(agent, code)| code.map(|code| (agent, code))).collect();
+    let scheme = if shared.cfg.secure_cookies { "https" } else { "http" };
+    let links = listed
+        .into_iter()
+        .map(|(agent, how)| {
+            let open = match how {
+                page::Listed::NoAddress => Offer::NoAddress,
+                _ => issued
+                    .remove(&agent)
+                    .and_then(|code| page::app_label_under(&agent, ship, suffix).map(|label| Offer::Open(origin_of(scheme, &label, suffix, port), code)))
+                    .unwrap_or(Offer::NotNow),
+            };
+            AppLink { agent, open }
+        })
+        .collect();
+    (links, false)
+}
+
+/// What an app's page is served under: scripts, styles, images, fonts, frames, fetches and forms
+/// restricted by CSP source matching (on a page served over plain HTTP that matching also lets
+/// through requests to the same host name over HTTPS); no script but its own files (and
+/// WebAssembly compiled from them); no worker; never in a frame; and the browser asked to block
+/// WebRTC. A browser that does not enforce that directive leaves WebRTC unrestricted, and the
+/// Chromium this was tried in did not enforce it: there a page could begin WebRTC connectivity
+/// checks, which can reach an address the page names. It cannot stop the page sending the
+/// browser itself to another address, as any link does.
+pub const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
+
+/// What the door's and the log routes' answers carry at an app's address: the file routes' policy
+/// (nothing to run or show as a page), and never in a frame.
+const APP_API_POLICY: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
+/// The policy of the server's own words at an app's address (a refused code's page).
+const APP_WORDS_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+/// The cookie an app's page holds its session in, at the app's own address only; behind TLS
+/// (`secure_cookies`) under a name a browser lets no other address set (`HOST_PAGE_COOKIE`).
+const PAGE_COOKIE: &str = "ship_page";
+const HOST_PAGE_COOKIE: &str = "__Host-ship_page";
+
+/// How long a session's cookie, the ship's or a page's, is kept by the browser: a year. A page's
+/// session ends with its device anyway.
+const COOKIE_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// The name of a page's cookie: behind TLS the host-locked one, else the plain one.
+fn page_cookie_name(shared: &Shared) -> &'static str {
+    if shared.cfg.secure_cookies { HOST_PAGE_COOKIE } else { PAGE_COOKIE }
+}
+
+/// The values of the cookies named `name` a request offers, at most four, each costing a lookup:
+/// in every `Cookie` field when `every_field` is set (host-locked cookies, so that a `__Host-`
+/// cookie in a later field is not missed), and otherwise in the first field alone, exactly as at
+/// the base.
+fn cookies_named(request: &Request, name: &str, every_field: bool) -> Vec<String> {
+    request
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("Cookie"))
+        .take(if every_field { usize::MAX } else { 1 })
+        .flat_map(|(_, cookies)| cookies.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(named, _)| *named == name)
+        .map(|(_, token)| token.to_string())
+        .take(4)
+        .collect()
+}
+
+/// Every answer at an app's address: the page's policy unless the answer has its own, never in a
+/// frame whatever its policy, a window of its own (`Cross-Origin-Opener-Policy`), and no address
+/// passed on when it is left.
+fn with_page_headers(mut reply: Reply) -> Reply {
+    if !reply.headers.iter().any(|(name, _)| *name == "Content-Security-Policy") {
+        reply = reply.with("Content-Security-Policy", PAGE_POLICY);
+    }
+    // Whatever policy an answer carries, it is never put in a frame.
+    for (name, value) in reply.headers.iter_mut() {
+        if *name == "Content-Security-Policy" && !value.contains("frame-ancestors") {
+            value.push_str("; frame-ancestors 'none'");
+        }
+    }
+    reply.headers.retain(|(name, _)| *name != "Referrer-Policy");
+    reply.with("Cross-Origin-Opener-Policy", "same-origin").with("Referrer-Policy", "no-referrer")
+}
+
+/// The session tokens a request offers at an app's address: those in its page cookies, at most
+/// four, as for the ship's own. Behind TLS only `__Host-ship_page` is read: there is no plain
+/// name to fall back to, since page sessions are new.
+fn page_tokens(shared: &Shared, request: &Request) -> Vec<String> {
+    cookies_named(request, page_cookie_name(shared), shared.cfg.secure_cookies)
+}
+
+/// The page cookie holding `token`, or clearing it when `token` is empty: for the whole of the
+/// app's address and nowhere else (no `Domain`), kept as long as the ship's own cookie.
+fn page_cookie(shared: &Shared, token: &str) -> String {
+    let secure = if shared.cfg.secure_cookies { "; Secure" } else { "" };
+    let age = if token.is_empty() { 0 } else { COOKIE_SECONDS };
+    format!("{}={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}", page_cookie_name(shared))
+}
+
+/// The methods an address of an app's own takes, for those under `/_ship/`.
+fn allowed_app(parts: &[&str]) -> Option<&'static str> {
+    match parts {
+        ["_ship", "enter"] | ["_ship", "leave"] => Some("POST"),
+        ["_ship", "api", _, "log", "entries" | "checkpoint"] => Some("GET"),
+        ["_ship", "api", _, _] => Some("POST"),
+        _ => None,
+    }
+}
+
+/// A request at an app's own address. Nothing else of the server is here: no sign-in, no
+/// devices, no other agent, no raw command, no files, no questions, no description. What there
+/// is, in order:
+///
+/// - An `Authorization` header is refused outright (401): a token is no credential here.
+/// - Under `/_ship/` (its first part compared without regard to case): `POST /_ship/enter`,
+///   `POST /_ship/leave`, `POST /_ship/api/<interface>/<method>` and `GET
+///   /_ship/api/<interface>/log/entries` and `.../log/checkpoint`, each refused with 405 for
+///   another method; any other address there is 404.
+/// - `POST /_ship/enter` takes a code from the ship's own page (`enter`), and needs no session.
+/// - Everything else needs a session of this agent's page, from a `ship_page` cookie, for an
+///   agent that still has a page: without one a `GET` of a page's address is sent to the ship's
+///   own page to be opened from there (303), and anything else is 401. A request other than
+///   `GET` must show it came from the app's own page (`from_own_page`), or it is 403.
+/// - Then the door and the log routes for this agent alone, JSON only, by the same functions as
+///   the ship's own routes; leaving; and the page's files for a `GET` of anything else.
+fn app_route(shared: &Shared, request: &mut Request, app: &App, path: &str, query: &str) -> Reply {
+    let runtime = &shared.runtime;
+    let method = request.method.clone();
+    let method = method.as_str();
+    if request.count("Authorization") > 0 {
+        return Reply::text(401, "not signed in: this address takes no token");
+    }
+    // No service worker: whatever is asked for, and whatever the policy lets a browser try.
+    if request.count("Service-Worker") > 0 {
+        return Reply::text(403, "an app's page may not have a service worker");
+    }
+    let Some(parts) = path.trim_start_matches('/').split('/').map(|part| decode(part, false)).collect::<Option<Vec<String>>>() else {
+        return Reply::text(400, "the address is not valid text");
+    };
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let reserved = parts.first().is_some_and(|first| first.eq_ignore_ascii_case(page::RESERVED));
+    match allowed_app(&parts) {
+        Some(allow) if !allow.split(", ").any(|takes| takes == method) => return Reply::text(405, "method not allowed").with("Allow", allow),
+        None if reserved => return Reply::text(404, "not found"),
+        _ => {}
+    }
+    if parts.as_slice() == ["_ship", "enter"] {
+        return enter(shared, request, app);
+    }
+
+    let browsing = method == "GET" && !reserved;
+    let signed_out = || if browsing { Reply::text(303, "see other").with("Location", format!("{}/", app.ship_origin())) } else { Reply::text(401, "not signed in") };
+    let Some(token) = (match page_session(shared, request, app) {
+        Ok(token) => token,
+        Err(error) => return failure(error),
+    }) else {
+        return signed_out();
+    };
+    // A session is good only while its agent has a page. The page is held only for a file's
+    // answer: for anything else it is let go before the request goes on (a log's wait holds none).
+    let files = match runtime.page(&app.ship, &app.agent) {
+        Ok(Some(files)) => files,
+        Ok(None) => return signed_out(),
+        Err(error) => return failure(error),
+    };
+    if method == "GET" && !reserved {
+        return page_file(&files, &parts);
+    }
+    drop(files);
+    if method != "GET" && !from_app_page(request, app) {
+        return Reply::text(403, "this request did not come from the app's own page");
+    }
+
+    let done = |result: Result<Reply, Error>| result.unwrap_or_else(failure);
+    let (ship, agent) = (app.ship.as_str(), app.agent.as_str());
+    match (method, parts.as_slice()) {
+        ("POST", ["_ship", "leave"]) => done(runtime.page_leave(ship, agent, &token).map(|_| Reply::text(204, "").with("Set-Cookie", page_cookie(shared, "")))),
+        // The door for this agent alone, JSON only.
+        ("POST", ["_ship", "api", interface, method]) => {
+            let kind = request.header("Content-Type");
+            if api::encoding_of(kind) != Some(api::Encoding::Json) {
+                return Reply::text(415, "send the body as application/json").with("Content-Security-Policy", APP_API_POLICY);
+            }
+            done(api::door_call(runtime, ship, agent, interface, method, kind, &request.body).map(door_reply)).with("Content-Security-Policy", APP_API_POLICY)
+        }
+        // A log, read again only while the session holds after any wait.
+        ("GET", ["_ship", "api", interface, "log", "entries"]) => {
+            let still = || matches!(runtime.page_session(ship, agent, &token), Ok(Some(_)));
+            log_json_entries(shared, ship, agent, interface, query, Some(&still)).with("Content-Security-Policy", APP_API_POLICY)
+        }
+        ("GET", ["_ship", "api", interface, "log", "checkpoint"]) => {
+            let stopping = || shared.stop.load(Ordering::Relaxed);
+            let found = api::log_of(runtime, ship, agent, interface).map_or_else(api::Unanswered::answered, |()| api::door_log_checkpoint(runtime, ship, agent, interface, &stopping));
+            done(found.map(door_reply)).with("Content-Security-Policy", APP_API_POLICY)
+        }
+        _ => Reply::text(405, "method not allowed").with("Allow", "GET"),
+    }
+}
+
+/// The token of the page session a request at an app's address holds, if it holds one of this
+/// agent's (its page cookies tried in turn, at most four).
+fn page_session(shared: &Shared, request: &Request, app: &App) -> Result<Option<String>, Error> {
+    for token in page_tokens(shared, request) {
+        match shared.runtime.page_session(&app.ship, &app.agent, &token) {
+            Ok(Some(_)) => return Ok(Some(token)),
+            Ok(None) | Err(Error::NotSignedIn | Error::UnknownShip(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a request at an app's address came from that app's own page: `Sec-Fetch-Site:
+/// same-origin`, or, with none, an `Origin` that is the app's own origin: the same scheme (the
+/// server's), the same host (built from checked parts) and the same effective port, an absent
+/// port being the scheme's default (80 for `http`, 443 for `https`). The ship's own routes keep
+/// `from_own_page`.
+fn from_app_page(request: &Request, app: &App) -> bool {
+    if let Some(site) = request.header("Sec-Fetch-Site") {
+        return site.eq_ignore_ascii_case("same-origin");
+    }
+    let Some(origin) = request.header("Origin") else { return false };
+    let Some((scheme, authority)) = origin.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case(app.scheme) || authority.starts_with('[') {
+        return false;
+    }
+    let Some((host, port)) = split_host(authority) else { return false };
+    let label = page::app_label(&app.agent, &app.ship).expect("a checked app has a label");
+    let default = if app.scheme == "https" { 443 } else { 80 };
+    host == format!("{label}{}", app.suffix) && port.unwrap_or(default) == app.port.unwrap_or(default)
+}
+
+/// One of a page's files, for a `GET` of `parts`: the file at exactly that path, byte for byte,
+/// with the media type from the fixed list and the page's policy; or, for a path that is no file
+/// and whose last part holds no `.`, the page's `index.html` (so a page can route by path); else
+/// 404. A part that held an encoded `/` is never part of a file's path.
+fn page_file(files: &page::Files, parts: &[&str]) -> Reply {
+    if parts.iter().any(|part| part.contains('/')) {
+        return Reply::text(404, "not found");
+    }
+    let path = parts.join("/");
+    let last = parts.last().copied().unwrap_or_default();
+    let found = files.get(&path).or_else(|| if last.contains('.') { None } else { files.get(page::INDEX) });
+    match found {
+        Some((kind, body)) => Reply::new(200, kind, body.to_vec()).with("Content-Security-Policy", PAGE_POLICY),
+        None => Reply::text(404, "not found"),
+    }
+}
+
+/// `POST /_ship/enter` at an app's address: a code from the ship's own page, traded for a session
+/// of this agent's page. The code is the proof: the ship put it only into its own page, for a
+/// signed-in device, and it is 128 random bits, good once and for two minutes. So nothing else is
+/// looked at: not `Sec-Fetch-Site`, `Origin` or `Referer` (to a browser the ship's address and an
+/// app's are two sites under `.localhost` or a suffix on the public suffix list, and a form from
+/// the ship's page then arrives as from another site), and no cookie. Its body is a form holding
+/// the code and nothing else. The code must be one the ship made for this agent, unused, in time,
+/// for a device still signed in (`Runtime::page_enter`); anything else is 403 with plain words and
+/// a link back to the ship's page. A good code is answered 200 with a small page at the app's own
+/// address that sets the session's cookie and goes on to `/` by itself (a refresh, and a link):
+/// the request that follows starts from the app's own page, so the browser sends a `SameSite=Strict`
+/// cookie with it, where it would not on a redirect at the end of a request from another site.
+fn enter(shared: &Shared, request: &Request, app: &App) -> Reply {
+    let ship_origin = app.ship_origin();
+    let refused = |why: &str| {
+        let content = format!(
+            "<h1>This page did not open</h1><p>{why}</p><p><a href=\"{origin}/\">Back to ~{ship}</a>, to open it from there.</p>",
+            why = escape(why),
+            origin = escape(&ship_origin),
+            ship = escape(&app.ship),
+        );
+        Reply::new(403, "text/html; charset=utf-8", page("This page did not open", &content).into_bytes()).with("Content-Security-Policy", APP_WORDS_POLICY)
+    };
+    let form = request.header("Content-Type").is_some_and(|kind| kind.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"));
+    let body = std::str::from_utf8(&request.body).unwrap_or_default();
+    let code = match body.split_once('=') {
+        Some(("code", code)) if form && !code.contains('&') => code,
+        _ => return refused("It was not opened with a form from the ship's own page."),
+    };
+    match shared.runtime.page_enter(&app.ship, &app.agent, code) {
+        Ok(Some(token)) => Reply::new(200, "text/html; charset=utf-8", arrival_page(&app.agent).into_bytes()).with("Set-Cookie", page_cookie(shared, &token)),
+        Ok(None) => refused("The code it was opened with does not open this page: it was used already, its two minutes are up, it is for another app, or the device it was made for has signed out."),
+        Err(error) => failure(error),
+    }
+}
+
+/// The page a good code is answered with, at the app's own address: no script, a refresh that
+/// goes on to `/` at once, and a link to press if it does not.
+fn arrival_page(agent: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta http-equiv=\"refresh\" content=\"0; url=/\"><title>Opening {agent}</title><style>{STYLE}</style></head>\
+         <body><h1>Opening {agent}</h1><p><a href=\"/\">Open the page</a></p></body></html>",
+        agent = escape(agent)
+    )
+}
+
 /// How a request proved who it is.
 #[derive(Clone, Copy, PartialEq)]
 enum Via {
@@ -626,30 +1093,53 @@ enum Via {
 
 const COOKIE: &str = "ship_token";
 
-/// The tokens a request offers: the one in an `Authorization` header, or else those in its
-/// cookies. A browser can hold several cookies of the same name set for different paths or by
-/// a parent domain, and sends them all, so each is tried. Only a few, since each costs a lookup.
-fn credentials(request: &Request) -> Option<(Vec<String>, Via)> {
-    if let Some(value) = request.header("Authorization") {
-        let token = value.strip_prefix("Bearer ").unwrap_or_default().trim().to_string();
-        return Some((vec![token], Via::Header));
-    }
-    let cookies = request.header("Cookie")?;
-    let tokens: Vec<String> = cookies
-        .split(';')
-        .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(name, _)| *name == COOKIE)
-        .map(|(_, token)| token.to_string())
-        .take(4)
-        .collect();
-    (!tokens.is_empty()).then_some((tokens, Via::Cookie))
+/// The ship's own cookie behind TLS for a ship named by its host: a name a browser lets no other
+/// address set, so that no app's page beside the ship can plant one (`__Host-`: `Secure`,
+/// `Path=/`, no `Domain`).
+const HOST_COOKIE: &str = "__Host-ship_token";
+
+/// Whether the ship's own cookie is host-locked: behind TLS (`secure_cookies`) and for a ship named
+/// by its host (`root` empty). For a ship named by path, or without TLS, it is `ship_token` as before.
+fn host_locked(shared: &Shared, root: &str) -> bool {
+    shared.cfg.secure_cookies && root.is_empty()
 }
 
-fn cookie(shared: &Shared, root: &str, token: &str, keep: bool) -> String {
+/// The tokens a request offers: the one in an `Authorization` header, or else those in its
+/// cookies, with the name of the cookie they came in. A browser can hold several cookies of the
+/// same name set for different paths or by a parent domain, and sends them all, so each is tried.
+/// Only a few, since each costs a lookup. Where the cookie is host-locked (`host_locked`), a
+/// `__Host-ship_token` offered is the only one looked at; only when none is offered is the plain
+/// `ship_token` read, so that a browser signed in before keeps its sign-in.
+fn credentials(shared: &Shared, request: &Request, root: &str) -> Option<(Vec<String>, Via, &'static str)> {
+    if let Some(value) = request.header("Authorization") {
+        let token = value.strip_prefix("Bearer ").unwrap_or_default().trim().to_string();
+        return Some((vec![token], Via::Header, COOKIE));
+    }
+    // Every `Cookie` field only where the cookie is host-locked; elsewhere the first field
+    // alone, as at the base.
+    let locked_mode = host_locked(shared, root);
+    if locked_mode {
+        let locked = cookies_named(request, HOST_COOKIE, true);
+        if !locked.is_empty() {
+            return Some((locked, Via::Cookie, HOST_COOKIE));
+        }
+    }
+    let tokens = cookies_named(request, COOKIE, locked_mode);
+    (!tokens.is_empty()).then_some((tokens, Via::Cookie, COOKIE))
+}
+
+/// The ship's own cookie named `name`, holding `token` (kept a year) or clearing it.
+fn cookie_named(shared: &Shared, name: &str, root: &str, token: &str, keep: bool) -> String {
     let path = if root.is_empty() { "/" } else { root };
-    let age = if keep { 365 * 24 * 60 * 60 } else { 0 };
+    let age = if keep { COOKIE_SECONDS } else { 0 };
     let secure = if shared.cfg.secure_cookies { "; Secure" } else { "" };
-    format!("{COOKIE}={token}; Path={path}; Max-Age={age}; HttpOnly; SameSite=Strict{secure}")
+    format!("{name}={token}; Path={path}; Max-Age={age}; HttpOnly; SameSite=Strict{secure}")
+}
+
+/// The ship's own cookie as sign-in sets it: host-locked where it can be.
+fn cookie(shared: &Shared, root: &str, token: &str, keep: bool) -> String {
+    let name = if host_locked(shared, root) { HOST_COOKIE } else { COOKIE };
+    cookie_named(shared, name, root, token, keep)
 }
 
 /// Whether a request that came with a cookie was made by one of the ship's own pages. A
@@ -722,19 +1212,27 @@ fn respond<'a>(shared: &'a Shared, request: &mut Request) -> Answer<'a> {
 }
 
 fn respond_whole<'a>(shared: &'a Shared, request: &mut Request, streamed: &mut Option<Download<'a>>, after: &mut Option<After<'a>>) -> Reply {
-    let (path, query) = request.url.split_once('?').unwrap_or((&request.url, ""));
-    let Some((ship, root, rest)) = locate(&shared.cfg, request.header("Host"), path) else {
-        return Reply::text(404, "not found");
+    let url = request.url.clone();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    // An app's address is told from a ship's first, by its host alone, and answered by its own
+    // routes: nothing of the ship's own routes is ever reached from there, and nothing of an
+    // app's from a ship's address.
+    let (ship, root, rest) = match place(shared, request.header("Host"), path) {
+        Some(Place::Ship { ship, root, rest }) => (ship, root, rest),
+        Some(Place::App(app)) => return with_page_headers(app_route(shared, request, &app, path, query)),
+        Some(Place::Unknown) | None => return Reply::text(404, "not found"),
+        Some(Place::BadHost) => return Reply::text(400, BAD_HOST),
     };
     let method = request.method.as_str();
     let runtime = &shared.runtime;
+    let pages = page_suffix(&shared.cfg).is_some();
     // Split first and decode after, so that a name holding an encoded slash stays one name.
     let Some(parts) = rest.trim_start_matches('/').split('/').map(|part| decode(part, false)).collect::<Option<Vec<String>>>() else {
         return Reply::text(400, "the address is not valid text");
     };
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     // A method this address does not take is refused, saying which it does take.
-    if let Some(allow) = allowed(&parts) {
+    if let Some(allow) = allowed(&parts, pages) {
         if !allow.split(", ").any(|takes| takes == method) {
             return Reply::text(405, "method not allowed").with("Allow", allow);
         }
@@ -765,7 +1263,7 @@ fn respond_whole<'a>(shared: &'a Shared, request: &mut Request, streamed: &mut O
     // Everything else is the owner's, so the request must come from a signed-in device.
     let browsing = method == "GET" && parts.as_slice() == [""];
     let signed_out = || if browsing { Reply::redirect(&format!("{root}/signin")) } else { Reply::text(401, "not signed in") };
-    let Some((tokens, via)) = credentials(request) else { return signed_out() };
+    let Some((tokens, via, named)) = credentials(shared, request, &root) else { return signed_out() };
     let mut device = None;
     for token in &tokens {
         match runtime.authenticate(&ship, token) {
@@ -784,14 +1282,30 @@ fn respond_whole<'a>(shared: &'a Shared, request: &mut Request, streamed: &mut O
 
     let done = |result: Result<Reply, Error>| result.unwrap_or_else(failure);
     match (method, parts.as_slice()) {
-        ("GET", [""]) => done(runtime.devices(&ship).map(|devices| Reply::html(200, home_page(&ship, &root, &device, &devices)))),
+        ("GET", [""]) => done(home(shared, &ship, &root, &device, request.header("Host"), None)),
+        // The owner ends every session of one app's page, from every device. A browser is answered
+        // with the ship's page, saying so.
+        ("POST", ["pages", agent, "end"]) if pages => {
+            if check_agent_name(agent).is_err() {
+                return Reply::text(400, "not a valid name");
+            }
+            done(runtime.page_end(&ship, agent).and_then(|_| match via {
+                Via::Cookie => home(shared, &ship, &root, &device, request.header("Host"), Some(&format!("The sessions of {agent}'s page were ended, on every device."))),
+                Via::Header => Ok(Reply::text(204, "")),
+            }))
+        }
         ("GET", ["devices"]) => {
             done(runtime.devices(&ship).map(|devices| Reply::proto(200, &DeviceList { devices, current: device.id })))
         }
         ("POST", ["signout"]) => {
             let gone = runtime.revoke_device(&ship, device.id);
             done(gone.map(|_| match via {
-                Via::Cookie => Reply::redirect(&format!("{root}/signin")).with("Set-Cookie", cookie(shared, &root, "", false)),
+                // The cookie it came in is cleared; where the cookie is host-locked, the plain
+                // name too, so that a cookie from before is not left to sign the browser in.
+                Via::Cookie if host_locked(shared, &root) => Reply::redirect(&format!("{root}/signin"))
+                    .with("Set-Cookie", cookie_named(shared, HOST_COOKIE, &root, "", false))
+                    .with("Set-Cookie", cookie_named(shared, COOKIE, &root, "", false)),
+                Via::Cookie => Reply::redirect(&format!("{root}/signin")).with("Set-Cookie", cookie_named(shared, named, &root, "", false)),
                 Via::Header => Reply::text(204, ""),
             }))
         }
@@ -823,7 +1337,7 @@ fn respond_whole<'a>(shared: &'a Shared, request: &mut Request, streamed: &mut O
         }
         // A described interface's log in JSON, which the agent itself renders (see `api`):
         // beside the door, with its headers, and sharing the protobuf route's waiting.
-        ("GET", ["agents", agent, "api", interface, "log", "entries"]) => log_json_entries(shared, &ship, agent, interface, query).with("Content-Security-Policy", FILE_POLICY),
+        ("GET", ["agents", agent, "api", interface, "log", "entries"]) => log_json_entries(shared, &ship, agent, interface, query, None).with("Content-Security-Policy", FILE_POLICY),
         ("GET", ["agents", agent, "api", interface, "log", "checkpoint"]) => {
             let stopping = || shared.stop.load(Ordering::Relaxed);
             let found = api::log_of(runtime, &ship, agent, interface).map_or_else(api::Unanswered::answered, |()| api::door_log_checkpoint(runtime, &ship, agent, interface, &stopping));
@@ -1457,9 +1971,11 @@ fn send_file(shared: &Shared, stream: &mut TcpStream, download: Download) {
 }
 
 
-/// The methods an address takes, if it is one this server has.
-fn allowed(parts: &[&str]) -> Option<&'static str> {
+/// The methods an address takes, if it is one this server has. `pages`: whether the server has
+/// apps' pages, and so the route that ends an app's sessions.
+fn allowed(parts: &[&str], pages: bool) -> Option<&'static str> {
     match parts {
+        ["pages", _, "end"] if pages => Some("POST"),
         ["signin"] => Some("GET, POST"),
         ["files", "kept"] => Some("GET, DELETE"),
         ["files", "kept", _] => Some("DELETE"),
@@ -1595,8 +2111,9 @@ fn entries(shared: &Shared, ship: &str, agent: &str, log: &str, query: &str) -> 
 /// interface or log), then they are waited on exactly as on the protobuf route, by the same code
 /// and under the same limit; then the entries are read and rendered by the agent
 /// (`api::door_log_entries`). The worker checks shutdown before submitting each render. A
-/// submitted render can wait for the ship's slot and run during shutdown.
-fn log_json_entries(shared: &Shared, ship: &str, agent: &str, interface: &str, query: &str) -> Reply {
+/// submitted render can wait for the ship's slot and run during shutdown. `still`, at an app's
+/// address: whether its session still holds, asked after the wait and before the entries are read.
+fn log_json_entries(shared: &Shared, ship: &str, agent: &str, interface: &str, query: &str, still: Option<&dyn Fn() -> bool>) -> Reply {
     let runtime = &shared.runtime;
     let asked = match LogQuery::strict(shared, query) {
         Ok(asked) => asked,
@@ -1607,6 +2124,10 @@ fn log_json_entries(shared: &Shared, ship: &str, agent: &str, interface: &str, q
     }
     if let Err(error) = wait_for_entries(shared, ship, agent, interface, asked.after, asked.wait) {
         return failure(error);
+    }
+    // At an app's address, the session is looked up again after the wait, before anything is read.
+    if still.is_some_and(|still| !still()) {
+        return Reply::text(401, "not signed in");
     }
     let stopping = || shared.stop.load(Ordering::Relaxed);
     api::door_log_entries(runtime, ship, agent, interface, asked.after, asked.max_bytes, &stopping).map_or_else(failure, door_reply)
@@ -1627,6 +2148,10 @@ fn sign_in(shared: &Shared, ship: &str, root: &str, code: &str, label: &str, bro
     });
     match signed_in {
         // Straight on to the ship's page, so the code does not stay in the address bar.
+        // Where the cookie is host-locked, a plain one from before is expired at the same time.
+        Ok((token, _)) if browser && host_locked(shared, root) => {
+            Reply::redirect(&format!("{root}/")).with("Set-Cookie", cookie(shared, root, &token, true)).with("Set-Cookie", cookie_named(shared, COOKIE, root, "", false))
+        }
         Ok((token, _)) if browser => Reply::redirect(&format!("{root}/")).with("Set-Cookie", cookie(shared, root, &token, true)),
         Ok((token, device)) => Reply::proto(200, &SignInReply { token, device: Some(device) }),
         Err(error) if browser => {
@@ -1681,7 +2206,26 @@ fn signin_page(ship: &str, root: &str, problem: Option<&str>) -> String {
     page(&format!("Sign in to ~{ship}"), &content)
 }
 
-fn home_page(ship: &str, root: &str, current: &Device, devices: &[Device]) -> String {
+/// The ship's own page for `device`, with `said` (a sentence of the server's own) at its top if
+/// given. Apps with pages are listed only where there are pages, and only on the ship's own
+/// address by host name. Its forms may go to exactly the apps' origins it shows buttons for.
+fn home(shared: &Shared, ship: &str, root: &str, device: &Device, host: Option<&str>, said: Option<&str>) -> Result<Reply, Error> {
+    let devices = shared.runtime.devices(ship)?;
+    let (apps, unlisted) = match page_suffix(&shared.cfg) {
+        Some(suffix) if root.is_empty() => app_links(shared, ship, &suffix, device, host),
+        _ => (Vec::new(), false),
+    };
+    let origins: Vec<&str> = apps
+        .iter()
+        .filter_map(|app| match &app.open {
+            Offer::Open(origin, _) => Some(origin.as_str()),
+            _ => None,
+        })
+        .collect();
+    Ok(Reply::html_forms(200, home_page(ship, root, device, &devices, &apps, unlisted, said), &origins))
+}
+
+fn home_page(ship: &str, root: &str, current: &Device, devices: &[Device], apps: &[AppLink], unlisted: bool, said: Option<&str>) -> String {
     let rows: String = devices
         .iter()
         .map(|device| {
@@ -1695,8 +2239,39 @@ fn home_page(ship: &str, root: &str, current: &Device, devices: &[Device]) -> St
             )
         })
         .collect();
+    // The apps with pages, each opened by a form sent to the app's own address with a one-time
+    // code made for it and this device; none listed, and nothing of this, where there are none.
+    let apps: String = if unlisted {
+        "<h2>Apps</h2><p class=\"error\">The apps cannot be listed just now.</p>".to_string()
+    } else if apps.is_empty() {
+        String::new()
+    } else {
+        let items: String = apps
+            .iter()
+            .map(|app| {
+                let agent = escape(&app.agent);
+                let end = format!(
+                    "<form class=\"inline\" method=\"post\" action=\"{root}/pages/{agent}/end\"><button type=\"submit\">End its sessions</button></form>",
+                    root = escape(root),
+                );
+                match &app.open {
+                    Offer::Open(origin, code) => format!(
+                        "<li>{agent} <form class=\"inline\" method=\"post\" action=\"{origin}/_ship/enter\">\
+                         <input type=\"hidden\" name=\"code\" value=\"{code}\"><button type=\"submit\">Open</button></form> {end}</li>",
+                        origin = escape(origin),
+                        code = escape(code),
+                    ),
+                    Offer::NotNow => format!("<li>{agent} <span class=\"error\">Its page cannot be opened just now.</span> {end}</li>"),
+                    // An app with no address gets no form of any kind: its name and why, alone.
+                    Offer::NoAddress => format!("<li>{agent} <span class=\"error\">Its address would begin with xn--, which a host name keeps for other uses, so its page has no address of its own.</span></li>"),
+                }
+            })
+            .collect();
+        format!("<h2>Apps</h2><ul>{items}</ul>")
+    };
+    let said = said.map(|said| format!("<p>{}</p>", escape(said))).unwrap_or_default();
     let content = format!(
-        "<h1>~{ship}</h1><p>You are signed in as <strong>{label}</strong>.</p>\
+        "<h1>~{ship}</h1>{said}<p>You are signed in as <strong>{label}</strong>.</p>{apps}\
          <h2>Signed-in devices</h2><ul>{rows}</ul>\
          <form method=\"post\" action=\"{root}/signout\"><button type=\"submit\">Sign out of this browser</button></form>",
         ship = escape(ship),
@@ -1714,6 +2289,23 @@ mod log_json_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At an app's address every policy an answer carries forbids frames, whatever it said, and an
+    /// answer with none is given the page policy; the referrer and window headers go on too.
+    #[test]
+    fn every_policy_at_an_app_address_forbids_frames() {
+        let policies = |reply: &Reply| reply.headers.iter().filter(|(name, _)| *name == "Content-Security-Policy").map(|(_, value)| value.clone()).collect::<Vec<_>>();
+        let dressed = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", "default-src 'none'"));
+        assert_eq!(policies(&dressed), ["default-src 'none'; frame-ancestors 'none'"]);
+        let kept = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", APP_API_POLICY));
+        assert_eq!(policies(&kept), [APP_API_POLICY]);
+        let bare = with_page_headers(Reply::text(200, "x"));
+        assert_eq!(policies(&bare), [PAGE_POLICY]);
+        for reply in [&dressed, &kept, &bare] {
+            assert!(reply.headers.iter().any(|(name, value)| *name == "Cross-Origin-Opener-Policy" && value == "same-origin"));
+            assert_eq!(reply.headers.iter().filter(|(name, _)| *name == "Referrer-Policy").map(|(_, value)| value.as_str()).collect::<Vec<_>>(), ["no-referrer"]);
+        }
+    }
 
     /// Once the time is up nothing more is sent, even to a client with room to take it.
     #[test]

@@ -9,6 +9,10 @@ rust-version.workspace = true
 # shared by the runtime, which checks them at install, and the client generator. Off for the
 # kernel and the agents, which never read a description.
 describe = ["dep:prost-types", "dep:wasmparser"]
+# The rules an app's web page must follow (`ship_proto::page`), shared by the runtime, which
+# checks a page at install and serves it, and the build helper in `ship-sdk-build`, which packs
+# one. Off for the kernel and the agents, which never read a page.
+page = []
 
 [dependencies]
 prost = "0.14"

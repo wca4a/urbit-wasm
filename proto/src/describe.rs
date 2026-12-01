@@ -53,11 +53,18 @@ pub enum SectionError {
 /// The bytes of a module's `ship.api.v1` section: `None` if it has none, and an error if it has
 /// more than one, if the section is larger than `limit`, or if the module cannot be read.
 pub fn section(module: &[u8], limit: usize) -> Result<Option<&[u8]>, SectionError> {
+    custom_section(module, SECTION, limit)
+}
+
+/// The bytes of a module's custom section named `name`, read the same way as `section`: `None`
+/// if it has none, and an error if it has more than one, if the section is larger than `limit`,
+/// or if the module cannot be read. The runtime reads an app's page (`ship.page.v1`) with it.
+pub fn custom_section<'a>(module: &'a [u8], name: &str, limit: usize) -> Result<Option<&'a [u8]>, SectionError> {
     let mut found = None;
     for payload in Parser::new(0).parse_all(module) {
         let payload = payload.map_err(|e| SectionError::Unreadable(e.to_string()))?;
         if let Payload::CustomSection(reader) = payload {
-            if reader.name() != SECTION {
+            if reader.name() != name {
                 continue;
             }
             if found.is_some() {

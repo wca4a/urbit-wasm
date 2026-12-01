@@ -915,6 +915,37 @@ fn a_client_that_goes_away_holds_its_place_until_the_wait_ends() {
     assert_eq!(finish(second).0, 200);
 }
 
+/// At an app's address a log's wait is followed by a second look at the page session: one ended
+/// while the request waited is answered 401, and nothing is read; one still open is answered with
+/// what is there. While it waits it holds no page.
+#[test]
+fn a_page_session_ended_during_a_wait_is_looked_at_again_after_it() {
+    let ship = Ship::new("page-wait", fast(), ServerConfig { ship_host_suffix: Some(".localhost".into()), ..ServerConfig::default() });
+    let after = ship.sign("book", "one");
+    let device = ship.rt.devices("~zod").unwrap()[0].id;
+    let code = ship.rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
+    let token = ship.rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    let addr = ship.server().addr();
+    let poll = || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        write!(stream, "GET /_ship/api/guestbook/log/entries?after={after}&wait=1 HTTP/1.1\r\nHost: book-0-zod.localhost:{}\r\nCookie: ship_page={token}\r\n\r\n", addr.port()).unwrap();
+        stream
+    };
+    assert_eq!(finish(poll()).0, 200);
+    let (reached, let_go) = ship.rt.inner.gates.arm("long poll waiting");
+    let polling = poll();
+    reached.recv_timeout(Duration::from_secs(10)).expect("the poll to begin waiting");
+    // While it waits it holds no page: the page read is held by the cache and by this test alone.
+    let page = ship.rt.page("~zod", "book").unwrap().unwrap();
+    assert_eq!(Arc::strong_count(&page), 2);
+    drop(page);
+    assert_eq!(ship.rt.page_end("~zod", "book").unwrap(), 1);
+    drop(let_go);
+    let (status, _, body) = finish(polling);
+    assert_eq!((status, String::from_utf8_lossy(&body).into_owned()), (401, "not signed in".to_string()));
+}
+
 /// A server being stopped: a long poll on the JSON route stops waiting within a stretch of its
 /// loop, and a request held just before it renders renders nothing once the server is stopping.
 #[test]

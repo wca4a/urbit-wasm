@@ -8,6 +8,9 @@ include!(concat!(env!("OUT_DIR"), "/ship.v1.rs"));
 #[cfg(feature = "describe")]
 pub mod describe;
 
+#[cfg(feature = "page")]
+pub mod page;
+
 /// The longest interface name the kernel and the runtime accept.
 pub const MAX_INTERFACE_BYTES: usize = 128;
 

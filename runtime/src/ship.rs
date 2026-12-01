@@ -1806,15 +1806,22 @@ impl Ship {
     /// command from the owner to it: `None` if no agent of that name is installed. Nothing is
     /// changed, and nothing is run but the kernel's decision.
     pub fn module_of(&mut self, rt: &Arc<Inner>, agent: &str) -> Result<Option<String>, Error> {
+        Ok(self.module_or_denial(rt, agent)?.ok())
+    }
+
+    /// As `module_of`, telling a denial's reason apart. The inquiry returns the routed module
+    /// hash on success, the reason for any failure classified as `Rejection::Denied`, and an error
+    /// for other failures.
+    pub(crate) fn module_or_denial(&mut self, rt: &Arc<Inner>, agent: &str) -> Result<Result<String, String>, Error> {
         self.begin("BEGIN")?;
         let env = self.env(rt);
         let source = Source { owner: true, agent: String::new(), ship: String::new() };
         let routed = route(&env, &source, agent, Kind::Command, "");
         self.rollback();
         match routed {
-            Ok((_, reply)) => Ok(Some(reply.module)),
+            Ok((_, reply)) => Ok(Ok(reply.module)),
             Err(e) => match classify(&e) {
-                Rejection::Denied(_) => Ok(None),
+                Rejection::Denied(reason) => Ok(Err(reason)),
                 other => Err(Error::Rejected(other)),
             },
         }
@@ -1830,12 +1837,23 @@ impl Ship {
     /// Put a request to the kernel on the owner's behalf. Its changes are kept only when `write`
     /// is set and the kernel accepts the request.
     pub fn admin(&mut self, rt: &Arc<Inner>, request: &AdminRequest, write: bool) -> Result<AdminReply, Error> {
+        self.admin_then(rt, request, write, |_| Ok(()))
+    }
+
+    /// `admin`, with `then` run in the same transaction once the kernel has accepted a change it
+    /// is to keep, before the commit. If `then` fails, nothing is kept, and its error is returned.
+    pub fn admin_then(&mut self, rt: &Arc<Inner>, request: &AdminRequest, write: bool, then: impl FnOnce(&Connection) -> Result<(), Error>) -> Result<AdminReply, Error> {
         self.begin(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?;
         let env = self.env(rt);
         let reply = kernel_call(&env, "admin", &request.encode_to_vec(), !write)
             .and_then(|bytes| Ok(AdminReply::decode(&*bytes)?));
         match reply {
             Ok(reply) if write && reply.ok => {
+                let also = then(&lock(&self.conn));
+                if let Err(e) = also {
+                    self.rollback();
+                    return Err(e);
+                }
                 // Whatever the change, and whether or not its commit is known to land, no answer
                 // an agent here gave about a file is used again: the ship is held, so no request
                 // is decided between the change and this.

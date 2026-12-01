@@ -15,7 +15,7 @@ ring = "0.17"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 sha2 = "0.10"
 stacker = "0.1"
-ship-proto = { path = "../proto", features = ["describe"] }
+ship-proto = { path = "../proto", features = ["describe", "page"] }
 urbit-id = { path = "../urbit-id" }
 wasm-encoder = "0.226"
 wasmparser = "0.226"

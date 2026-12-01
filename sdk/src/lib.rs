@@ -549,6 +549,28 @@ macro_rules! include_api {
     };
 }
 
+/// Embed the app's page that `ship_sdk_build::Page` packed into `OUT_DIR`, in the module as the
+/// custom section `ship.page.v1`, so that the page travels with the code. The ship checks it when
+/// the agent is installed and serves its files at the app's own address (see the README, An
+/// app's page). It works the same in an agent made with `agent!` or `typed_agent!`, and adds no
+/// export.
+///
+/// It links in the static library `ship_page` the build helper made, whole: an object file
+/// holding only the section, which the linker copies into the module as it is. So the page's
+/// bytes are in the module once, in its section, and not also in the module's data, where a
+/// `#[link_section]` static would put them too.
+///
+/// ```text
+/// ship_sdk::include_page!();
+/// ```
+#[macro_export]
+macro_rules! include_page {
+    () => {
+        #[link(name = "ship_page", kind = "static", modifiers = "+whole-archive")]
+        extern "C" {}
+    };
+}
+
 /// Declare an agent whose interfaces are described in proto files (see `api` and
 /// `ship-sdk-build`): the module `include_api!` made, then each interface it serves with the
 /// type that implements that interface's handlers, then any of `notify = f`, `receipt = f`,

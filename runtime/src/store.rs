@@ -19,6 +19,11 @@ use crate::{signed_bytes, AuditEntry, ChainCheck, Config, Durability, Effect, Er
 
 const SCHEMA_VERSION: i64 = 13;
 
+/// The version of a file that holds the tables for apps' pages (`PAGE_TABLES`). A file is made
+/// at `SCHEMA_VERSION` and stays there until a module carrying a page is first installed on the
+/// ship; that install adds the tables and this number in its own transaction (`add_page_tables`).
+const PAGES_VERSION: i64 = 14;
+
 // The schema and one query name a command by its number, where SQLite needs to see it written out.
 const _: () = assert!(Kind::Command as i32 == 1);
 // And the index on queued answers names an answer by its number.
@@ -432,6 +437,29 @@ CREATE TABLE saves (
 ) WITHOUT ROWID;
 ";
 
+/// The tables a file gains with its first page (version 14): the agents installed with a page
+/// (so that the ship's own page can list them), the one-time codes that open a page, and the
+/// sessions a page holds, each for one agent and made from one device's code. The codes and the
+/// sessions keep SQLite's row numbers, which tell the oldest when there are too many. They take
+/// six pages of the file (24 KiB), within `max_ship_bytes`.
+const PAGE_TABLES: &str = "
+CREATE TABLE page_agents (
+    agent TEXT PRIMARY KEY
+) WITHOUT ROWID;
+CREATE TABLE page_codes (
+    code_hash BLOB PRIMARY KEY,
+    agent TEXT NOT NULL,
+    device INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL
+);
+CREATE TABLE page_sessions (
+    token_hash BLOB PRIMARY KEY,
+    agent TEXT NOT NULL,
+    device INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+";
+
 /// Why a question that was waiting when a ship was exported was answered as having had no answer
 /// when the copy was brought in.
 pub const NOT_ASKED_AGAIN: &str = "this ship was brought in from a copy, and questions waiting in it are not asked again";
@@ -588,19 +616,51 @@ fn open_with(path: &Path, durability: Durability, max_bytes: u64, file_key: &[u8
     Ok((conn, owed))
 }
 
-pub fn check_meta(conn: &Connection, name: &str) -> Result<(), Error> {
+/// Check that a file is this ship's, and of a schema version this runtime opens: 13, or 14 for a
+/// file that holds the tables for apps' pages. Whether it holds them.
+pub fn check_meta(conn: &Connection, name: &str) -> Result<bool, Error> {
     let read = |key: &str| -> Result<Option<rusqlite::types::Value>, rusqlite::Error> {
         conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()
     };
     let bad = |why: &str| Error::BadShipFile(format!("{name}: {why}"));
-    match read("schema").map_err(|_| bad("not a ship file"))? {
-        Some(rusqlite::types::Value::Integer(SCHEMA_VERSION)) => {}
+    let pages = match read("schema").map_err(|_| bad("not a ship file"))? {
+        Some(rusqlite::types::Value::Integer(SCHEMA_VERSION)) => false,
+        Some(rusqlite::types::Value::Integer(PAGES_VERSION)) => true,
         _ => return Err(bad("unsupported schema version")),
-    }
+    };
     match read("name")? {
-        Some(rusqlite::types::Value::Text(stored)) if stored == name => Ok(()),
+        Some(rusqlite::types::Value::Text(stored)) if stored == name => Ok(pages),
         _ => Err(bad("file belongs to a different ship")),
     }
+}
+
+/// Whether a ship's file holds the tables for apps' pages (its version is 14). Only read: a file
+/// without them answers every question about pages with none.
+pub fn has_page_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    let version: Option<i64> = conn.prepare_cached("SELECT value FROM meta WHERE key = 'schema'")?.query_row([], |r| r.get(0)).optional()?;
+    Ok(version == Some(PAGES_VERSION))
+}
+
+/// A write that found the file full, as every growth past `max_ship_bytes` is refused.
+fn full_as_limit(e: rusqlite::Error) -> Error {
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        Error::Rejected(crate::Rejection::Limit("the ship's storage is full".into()))
+    } else {
+        Error::Store(e)
+    }
+}
+
+/// Give a file the tables for apps' pages and the version 14, inside the caller's transaction
+/// (the install of the ship's first module with a page). A file that has them is left as it is.
+/// A file without room for them is refused as any growth is, and the caller's transaction undoes
+/// everything.
+pub fn add_page_tables(conn: &Connection) -> Result<(), Error> {
+    if has_page_tables(conn)? {
+        return Ok(());
+    }
+    conn.execute_batch(PAGE_TABLES).map_err(full_as_limit)?;
+    conn.execute("UPDATE meta SET value = ?1 WHERE key = 'schema'", [PAGES_VERSION]).map_err(full_as_limit)?;
+    Ok(())
 }
 
 /// Open a ship file without changing anything about it, not even its journal mode.
@@ -1542,11 +1602,167 @@ pub fn device_count(conn: &Connection) -> rusqlite::Result<usize> {
     conn.prepare_cached("SELECT COUNT(*) FROM devices")?.query_row([], |r| r.get::<_, i64>(0)).map(|n| n as usize)
 }
 
-/// Forget a device, so its token stops working. Returns whether there was one.
+/// Forget a device, so its token stops working, and with it every page session made from its
+/// codes and every page code it was given. Returns whether there was one.
 pub fn device_revoke(conn: &Connection, id: u64) -> rusqlite::Result<bool> {
     // A number too large for SQLite to hold names no device.
     let Ok(id) = i64::try_from(id) else { return Ok(false) };
+    if has_page_tables(conn)? {
+        conn.prepare_cached("DELETE FROM page_sessions WHERE device = ?1")?.execute([id])?;
+        conn.prepare_cached("DELETE FROM page_codes WHERE device = ?1")?.execute([id])?;
+    }
     conn.prepare_cached("DELETE FROM devices WHERE seq = ?1")?.execute([id]).map(|gone| gone == 1)
+}
+
+// Apps' pages. The agents installed with a page are listed, so that the ship's own page can
+// offer to open them; a page is opened with a one-time code that page makes, bound to one agent
+// and to the device that asked; and a page holds a session of its own, good for that one agent.
+// Only hashes of codes and session tokens are kept.
+
+/// Note that `agent` was installed with a page (`has`), or without one. Without one, its codes
+/// and its sessions go too. With one, its codes and sessions go unless it was listed and its
+/// module before had a page that could be read (`kept`: a page-to-page replacement keeps them);
+/// and when `most` agents are listed already and it is not among them, the listings in `stale`
+/// (agents with no page-bearing module now) are dropped first, with their codes and sessions,
+/// and only then is the install refused if there is still no place.
+pub fn page_agent_set(conn: &Connection, agent: &str, has: bool, kept: bool, stale: &[String], most: usize) -> Result<(), Error> {
+    if !has {
+        // A file with no tables for pages has nothing to forget.
+        if has_page_tables(conn)? {
+            conn.prepare_cached("DELETE FROM page_agents WHERE agent = ?1")?.execute([agent])?;
+            page_end_agent(conn, agent)?;
+        }
+        return Ok(());
+    }
+    // The ship's first page: the tables are made now, in this install's transaction.
+    add_page_tables(conn)?;
+    let listed: bool = conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM page_agents WHERE agent = ?1)")?.query_row([agent], |r| r.get(0))?;
+    // A first page (or one after a module without a readable page): nothing opened before, for
+    // whatever was there, opens it.
+    if !listed || !kept {
+        page_end_agent(conn, agent)?;
+    }
+    let count = |conn: &Connection| -> rusqlite::Result<usize> { conn.prepare_cached("SELECT COUNT(*) FROM page_agents")?.query_row([], |r| r.get::<_, i64>(0)).map(|n| n as usize) };
+    if !listed && count(conn)? >= most {
+        for gone in stale {
+            conn.prepare_cached("DELETE FROM page_agents WHERE agent = ?1")?.execute([gone])?;
+            page_end_agent(conn, gone)?;
+        }
+        if count(conn)? >= most {
+            return Err(Error::TooMany("apps with pages"));
+        }
+    }
+    conn.prepare_cached("INSERT OR IGNORE INTO page_agents VALUES (?1)")?.execute([agent]).map_err(full_as_limit)?;
+    Ok(())
+}
+
+/// Whether the ship lists `agent` as installed with a page.
+pub fn page_listed(conn: &Connection, agent: &str) -> rusqlite::Result<bool> {
+    if !has_page_tables(conn)? {
+        return Ok(false);
+    }
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM page_agents WHERE agent = ?1)")?.query_row([agent], |r| r.get(0))
+}
+
+/// Whether a device of this number is signed in.
+pub fn device_known(conn: &Connection, id: u64) -> rusqlite::Result<bool> {
+    let Ok(id) = i64::try_from(id) else { return Ok(false) };
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM devices WHERE seq = ?1)")?.query_row([id], |r| r.get(0))
+}
+
+/// The agents installed with a page, by name, at most `most` of them.
+pub fn page_agents(conn: &Connection, most: usize) -> rusqlite::Result<Vec<String>> {
+    if !has_page_tables(conn)? {
+        return Ok(Vec::new());
+    }
+    conn.prepare_cached("SELECT agent FROM page_agents ORDER BY agent LIMIT ?1")?.query_map([most.min(i64::MAX as usize) as i64], |r| r.get(0))?.collect()
+}
+
+/// Keep a code that opens `agent`'s page for `device` until `expires`, dropping first the codes
+/// whose time has passed and then, while `most` are waiting, the oldest made.
+pub fn page_code_add(conn: &Connection, code_hash: &[u8; 32], agent: &str, device: u64, now: u64, expires: u64, most: usize) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM page_codes WHERE expires_ms <= ?1")?.execute([now.min(i64::MAX as u64) as i64])?;
+    let count: i64 = conn.prepare_cached("SELECT COUNT(*) FROM page_codes")?.query_row([], |r| r.get(0))?;
+    let over = (count as usize + 1).saturating_sub(most);
+    if over > 0 {
+        conn.prepare_cached("DELETE FROM page_codes WHERE rowid IN (SELECT rowid FROM page_codes ORDER BY rowid LIMIT ?1)")?.execute([over as i64])?;
+    }
+    conn.prepare_cached("INSERT INTO page_codes VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![&code_hash[..], agent, device.min(i64::MAX as u64) as i64, expires.min(i64::MAX as u64) as i64])
+        .map(drop)
+}
+
+/// Use up the code with this hash, whatever comes of it: it is gone once presented. The agent
+/// and device it was made for, if it was still in time and its device is still signed in.
+pub fn page_code_take(conn: &Connection, code_hash: &[u8; 32], now: u64) -> rusqlite::Result<Option<(String, u64)>> {
+    if !has_page_tables(conn)? {
+        return Ok(None);
+    }
+    let found = conn
+        .prepare_cached("SELECT page_codes.agent, page_codes.device, page_codes.expires_ms FROM page_codes JOIN devices ON devices.seq = page_codes.device WHERE page_codes.code_hash = ?1")?
+        .query_row([&code_hash[..]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))
+        .optional()?;
+    conn.prepare_cached("DELETE FROM page_codes WHERE code_hash = ?1")?.execute([&code_hash[..]])?;
+    Ok(found.filter(|(_, _, expires)| now < *expires).map(|(agent, device, _)| (agent, device)))
+}
+
+/// Record a page session for `agent`, made from `device`'s code, dropping the oldest while
+/// `most` are held.
+pub fn page_session_add(conn: &Connection, token_hash: &[u8; 32], agent: &str, device: u64, now: u64, most: usize) -> rusqlite::Result<()> {
+    let count: i64 = conn.prepare_cached("SELECT COUNT(*) FROM page_sessions")?.query_row([], |r| r.get(0))?;
+    let over = (count as usize + 1).saturating_sub(most);
+    if over > 0 {
+        conn.prepare_cached("DELETE FROM page_sessions WHERE rowid IN (SELECT rowid FROM page_sessions ORDER BY rowid LIMIT ?1)")?.execute([over as i64])?;
+    }
+    conn.prepare_cached("INSERT INTO page_sessions VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![&token_hash[..], agent, device.min(i64::MAX as u64) as i64, now.min(i64::MAX as u64) as i64])
+        .map(drop)
+}
+
+/// The agent and device of the page session whose token has this hash, if there is one and its
+/// device is still signed in.
+pub fn page_session_find(conn: &Connection, token_hash: &[u8; 32]) -> rusqlite::Result<Option<(String, u64)>> {
+    if !has_page_tables(conn)? {
+        return Ok(None);
+    }
+    conn.prepare_cached("SELECT page_sessions.agent, page_sessions.device FROM page_sessions JOIN devices ON devices.seq = page_sessions.device WHERE page_sessions.token_hash = ?1")?
+        .query_row([&token_hash[..]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
+        .optional()
+}
+
+/// End the page session whose token has this hash, if it is `agent`'s. Whether there was one.
+pub fn page_session_end(conn: &Connection, token_hash: &[u8; 32], agent: &str) -> rusqlite::Result<bool> {
+    if !has_page_tables(conn)? {
+        return Ok(false);
+    }
+    conn.prepare_cached("DELETE FROM page_sessions WHERE token_hash = ?1 AND agent = ?2")?.execute(params![&token_hash[..], agent]).map(|gone| gone == 1)
+}
+
+/// End every page session of `agent`, and drop its codes. How many sessions there were.
+pub fn page_end_agent(conn: &Connection, agent: &str) -> rusqlite::Result<usize> {
+    if !has_page_tables(conn)? {
+        return Ok(0);
+    }
+    conn.prepare_cached("DELETE FROM page_codes WHERE agent = ?1")?.execute([agent])?;
+    conn.prepare_cached("DELETE FROM page_sessions WHERE agent = ?1")?.execute([agent])
+}
+
+/// Every page session held, as (agent, device, created), oldest first.
+pub fn page_sessions(conn: &Connection) -> rusqlite::Result<Vec<(String, u64, u64)>> {
+    if !has_page_tables(conn)? {
+        return Ok(Vec::new());
+    }
+    conn.prepare_cached("SELECT agent, device, created_ms FROM page_sessions ORDER BY rowid")?
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?
+        .collect()
+}
+
+/// How many page codes are waiting.
+pub fn page_code_count(conn: &Connection) -> rusqlite::Result<usize> {
+    if !has_page_tables(conn)? {
+        return Ok(0);
+    }
+    conn.prepare_cached("SELECT COUNT(*) FROM page_codes")?.query_row([], |r| r.get::<_, i64>(0)).map(|n| n as usize)
 }
 
 /// Drop the one-time codes whose time has passed.
@@ -3388,14 +3604,24 @@ pub fn import(
     recovery: &[u8; 32],
     files_given: bool,
 ) -> Result<(String, u64), Error> {
+    // A copy made at this version, or at 13, the version before apps' pages: the schema is
+    // matched exactly against one or the other.
+    // A copy of a file at 13, or at 14 with the tables for apps' pages: the schema is matched
+    // exactly against one or the other, and the copy comes in at the version it was made at.
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(SCHEMA)?;
-    let expected = schema_objects(&reference, usize::MAX)?;
+    let plain = schema_objects(&reference, usize::MAX)?;
+    reference.execute_batch(PAGE_TABLES)?;
+    let with_pages = schema_objects(&reference, usize::MAX)?;
     // SQLite parses a file's whole schema before any query can limit it, so count the schema
     // entries straight from the file first.
-    if !schema_has(&contents, expected.len())? {
+    let (expected, pages) = if schema_has(&contents, plain.len())? {
+        (plain, false)
+    } else if schema_has(&contents, with_pages.len())? {
+        (with_pages, true)
+    } else {
         return Err(bad_row("schema does not match this runtime's"));
-    }
+    };
 
     // Limits go on before the first statement, because that is when SQLite reads and parses the
     // source's schema. They make it refuse oversized values and SQL instead of loading them.
@@ -3434,7 +3660,10 @@ pub fn import(
     }
     let in_time = || if Instant::now() > deadline { Err(bad_row("took too long")) } else { Ok(()) };
     in_time()?;
-    check_meta(&from, name)?;
+    // The version the copy says it is must be the one its tables are.
+    if check_meta(&from, name)? != pages {
+        return Err(bad_row("schema does not match this runtime's"));
+    }
     let kernel_hash = kernel(&from)?;
     check_hash(&kernel_hash)?;
 
@@ -4203,6 +4432,46 @@ pub fn import(
             return Err(bad_row("a sign-in code is recorded wrongly, or there are too many"));
         }
         to.execute("INSERT INTO signin_codes VALUES (?1, ?2, ?3)", params![hash, expires, reusable])?;
+    }
+
+    // Apps' pages, from a copy whose file had them (version 14; one at 13 has none, and comes in
+    // at 13). The agents
+    // listed with a page, and the page sessions, go with the ship as its devices do, so that a
+    // ship that moves keeps its owner's open pages: each session's token only as a hash of the
+    // right size, once, for an agent whose name is valid, made from a device that came across
+    // above, and no more than a ship may hold. The one-time codes that open a page do not
+    // travel: each is good for two minutes, made by the ship's own page for one browser, and
+    // the copy starts with none.
+    if pages {
+        add_page_tables(&to)?;
+        let mut listed = 0usize;
+        let mut stmt = from.prepare("SELECT agent FROM page_agents")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            in_time()?;
+            let agent = text(row, 0)?;
+            check_agent(&agent)?;
+            listed += 1;
+            if listed > crate::page::MOST_PAGE_AGENTS {
+                return Err(bad_row("more apps with pages than this runtime allows"));
+            }
+            to.execute("INSERT INTO page_agents VALUES (?1)", [agent])?;
+        }
+        let mut tokens: HashSet<Vec<u8>> = HashSet::new();
+        let mut stmt = from.prepare("SELECT token_hash, agent, device, created_ms FROM page_sessions ORDER BY rowid")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            in_time()?;
+            let (hash, agent, device, created) = (blob(row, 0, 32)?, text(row, 1)?, integer(row, 2)?, integer(row, 3)?);
+            check_agent(&agent)?;
+            let known: bool = to.query_row("SELECT EXISTS (SELECT 1 FROM devices WHERE seq = ?1)", [device], |r| r.get(0))?;
+            // A session only of an agent the copy lists as having a page.
+            let listed: bool = to.query_row("SELECT EXISTS (SELECT 1 FROM page_agents WHERE agent = ?1)", [&agent], |r| r.get(0))?;
+            if hash.len() != 32 || !known || !listed || tokens.len() >= crate::page::MOST_SESSIONS || !tokens.insert(hash.clone()) {
+                return Err(bad_row("a page session is recorded wrongly, or there are too many"));
+            }
+            to.execute("INSERT INTO page_sessions VALUES (?1, ?2, ?3, ?4)", params![hash, agent, device, created])?;
+        }
     }
 
     // Files. Only the rows come in here: the bytes come from the stream beside the copy, and

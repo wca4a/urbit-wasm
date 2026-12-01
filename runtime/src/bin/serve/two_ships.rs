@@ -7,7 +7,10 @@
 //! with JSON, and it puts a typed question to the guestbook on the other ship. In each, a command
 //! is turned down on purpose, and its reason comes back: at the JSON door, and on a receipt from
 //! the other ship. In the last, the owner's device reads the guestbook's log as JSON, and puts a
-//! question in JSON to the guestbook on the other ship itself.
+//! question in JSON to the guestbook on the other ship itself. Then two steps with the
+//! guestbook's own web page, which the first ship serves at the guestbook's own address: this
+//! program, acting as a browser over HTTP with the headers a browser sends, opens it from the
+//! ship's own page, loads it, and uses it; and then tries the walls that keep it to its one app.
 //!
 //! Everything it prints is for someone who is not a developer. The words it reads back from
 //! the programs it starts are in `said`, beside the code in `serve` that prints them.
@@ -49,6 +52,20 @@ const STEPS: usize = 8;
 /// How many steps with the guestbook come after those, numbered on their own so that the steps
 /// before them read as they always have.
 const GUESTBOOK_STEPS: usize = 3;
+
+/// How many steps with the guestbook's page come after those, numbered on their own too.
+const PAGE_STEPS: usize = 2;
+
+/// The host suffix the two ships are started with, so that each app with a page has an address
+/// of its own on this machine: `book-0-sampel-palnet.localhost`.
+const HOST_SUFFIX: &str = ".localhost";
+
+/// The policy an app's page is served with, written out here apart from the server's, so that the
+/// walk-through checks it rather than trusting it.
+const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
+
+/// A second guestbook on the first ship, with the same page, to try the walls between two apps.
+const SECOND_BOOK: &str = "visitors";
 
 /// How many lines each program's output keeps, to show when a step fails.
 const KEPT_LINES: usize = 2000;
@@ -331,7 +348,7 @@ impl Device {
     /// Every request here has a limit of its own (`limit`), so the agent's own read and write
     /// limits would never be used, and none are set.
     fn agent() -> ureq::Agent {
-        ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).max_idle_connections(0).build()
+        client(ureq::AgentBuilder::new())
     }
 
     /// Sign in to the ship at `addr` with its access code, as its owner would.
@@ -359,14 +376,7 @@ impl Device {
     /// writes of a request that keeps going slowly. The other end is always one of this
     /// walk-through's own programs, on this machine.
     fn limit(&self, request: ureq::Request) -> Done<ureq::Request> {
-        if STOPPING.load(Ordering::SeqCst) {
-            return Err(Stop::Interrupted);
-        }
-        let left = self.until.get().saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return failed(format!("there was no time left to ask {}", self.ship));
-        }
-        Ok(request.timeout(left))
+        limited(request, self.until.get(), self.ship)
     }
 
     /// The body of an answer to a request made through `limit`, read under the same limit, or
@@ -375,9 +385,7 @@ impl Device {
     /// most likely why the request went wrong), and nothing else is said.
     fn done(&self, answer: Result<ureq::Response, ureq::Error>, said: impl FnOnce(String) -> String) -> Done<Vec<u8>> {
         let body = body_of(answer);
-        if STOPPING.load(Ordering::SeqCst) {
-            return Err(Stop::Interrupted);
-        }
+        unless_stopped()?;
         body.map_err(|why| Stop::Failed(said(why)))
     }
 
@@ -613,15 +621,44 @@ impl Device {
         said.or_else(|why| failed(format!("{} could not be asked to put the question: {why}", self.ship)))
     }
 
-    /// Sign this device out, so that runs do not pile up devices on the ship. Ctrl-C is looked
-    /// at before (by `limit`) and not after: its answer is not used, it is the last request made
+    /// Sign this device out, so that runs do not pile up devices on the ship, within the deadline
+    /// the step under way has given the device (it sets none of its own). Ctrl-C is looked at
+    /// before (by `limit`) and not after: its answer is not used, it is the last request made
     /// with this device, and nothing that follows it would be skipped for a stop.
     fn sign_out(&self) {
-        self.until(Instant::now() + LIMIT);
         if let Ok(request) = self.limit(self.agent.post(&format!("{}/signout", self.base))) {
             let _ = request.set("Authorization", &self.auth()).send_bytes(b"");
         }
     }
+}
+
+/// The HTTP client both the owner's device and the browser of the page steps use, from `builder`:
+/// connecting has a fixed limit of 5 seconds, and no connection is kept (see `Device::agent`).
+fn client(builder: ureq::AgentBuilder) -> ureq::Agent {
+    builder.timeout_connect(Duration::from_secs(5)).max_idle_connections(0).build()
+}
+
+/// A request to `ship`, if Ctrl-C has not come and there is time left before `until`, with what
+/// is left as its limit (`Request::timeout`): the one deadline of the step, shared by every
+/// request of it and by every read of each answer (see `Device::limit` for what it does not
+/// bound). Both clients ask through this.
+fn limited(request: ureq::Request, until: Instant, ship: &str) -> Done<ureq::Request> {
+    unless_stopped()?;
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return failed(format!("there was no time left to ask {ship}"));
+    }
+    Ok(request.timeout(left))
+}
+
+/// Once a request is over, and before what came of it is judged: if Ctrl-C has come, that is
+/// the stop it is (the ships are stopped by it too, which is most likely why the request went
+/// wrong), whether the request was answered or failed. Both clients look through this.
+fn unless_stopped() -> Done<()> {
+    if STOPPING.load(Ordering::SeqCst) {
+        return Err(Stop::Interrupted);
+    }
+    Ok(())
 }
 
 /// Between two pieces of moving a file: stopped if Ctrl-C has come, and failed if the step's
@@ -738,7 +775,12 @@ fn prepare(dir: &Path, ship: &str, other: &str, modules: &[Vec<u8>; 3]) -> Resul
 fn give_guestbook(dir: &Path, ship: &str, other: &str, module: &[u8]) -> Result<(), String> {
     let runtime = Runtime::open(dir, Config::default()).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
     let guestbook = runtime.add_module(module).map_err(|e| format!("the guestbook module does not load: {e}"))?;
-    runtime.install(ship, "book", &guestbook, &book_manifest(other)).map_err(|e| format!("cannot install the guestbook agent on {ship}: {e}"))
+    runtime.install(ship, "book", &guestbook, &book_manifest(other)).map_err(|e| format!("cannot install the guestbook agent on {ship}: {e}"))?;
+    // The first ship has the guestbook a second time, as another app with the same page.
+    if ship == FIRST {
+        runtime.install(ship, SECOND_BOOK, &guestbook, &book_manifest(other)).map_err(|e| format!("cannot install the second guestbook on {ship}: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Run the walk-through. Returns the exit code: 0 when every step worked, 1 when one did not,
@@ -764,8 +806,15 @@ pub fn run(options: Options) -> i32 {
                 Stop::Failed(_) => 1,
                 Stop::Interrupted => 130,
             };
-            // The guestbook's steps are numbered on their own, after the others.
-            let which = if step > STEPS { format!("guestbook step {} of {GUESTBOOK_STEPS}", step - STEPS) } else { format!("step {step} of {STEPS}") };
+            // The guestbook's steps are numbered on their own, after the others, and its page's
+            // after those.
+            let which = if step > STEPS + GUESTBOOK_STEPS {
+                format!("page step {} of {PAGE_STEPS}", step - STEPS - GUESTBOOK_STEPS)
+            } else if step > STEPS {
+                format!("guestbook step {} of {GUESTBOOK_STEPS}", step - STEPS)
+            } else {
+                format!("step {step} of {STEPS}")
+            };
             match stop {
                 Stop::Failed(why) => {
                     println!();
@@ -798,7 +847,9 @@ pub fn run(options: Options) -> i32 {
 fn begin(step: &mut usize, what: &str) {
     *step += 1;
     println!();
-    if *step > STEPS {
+    if *step > STEPS + GUESTBOOK_STEPS {
+        println!("Page step {} of {PAGE_STEPS}: {what}", *step - STEPS - GUESTBOOK_STEPS);
+    } else if *step > STEPS {
         println!("Guestbook step {} of {GUESTBOOK_STEPS}: {what}", *step - STEPS);
     } else {
         println!("Step {step} of {STEPS}: {what}");
@@ -973,6 +1024,10 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
     let port = |offset: u16| options.ports.map_or(0, |first| first + offset);
     let common = |dir: &Path, net: u16, http: u16| {
         let mut args = vec!["--dir".to_string(), dir.display().to_string(), "--pretend-ids".into(), ids.display().to_string(), "--net".into(), format!("127.0.0.1:{net}"), "--addr".into(), format!("127.0.0.1:{http}")];
+        // Each app with a page has an address of its own under this machine's own name.
+        if dir != point_dir.as_path() {
+            args.extend(["--host-suffix".to_string(), HOST_SUFFIX.to_string()]);
+        }
         if let Some(seconds) = options.sleep_after {
             args.extend(["--sleep-after".to_string(), seconds.to_string()]);
         }
@@ -1347,8 +1402,36 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
         return failed(format!("the guestbook on {SECOND} held {theirs_held} signatures before the command it turned down and {theirs_after} after"));
     }
     println!("  The guestbook on {SECOND} still holds {}: the command did not run.", signatures(theirs_held));
+
+    println!();
+    println!("Two steps more, with the guestbook's own web page. Its files travel inside the guestbook's");
+    println!("module, and {FIRST} serves them at the guestbook's own address, apart from its own, so that");
+    println!("a browser keeps the page away from everything else on the ship. This program acts as the");
+    println!("browser, over HTTP, sending the headers a browser sends.");
+    let first_addr = addr_of(&first_device);
+    // Each page step has a deadline of its own, given to both clients.
+    let deadline = Instant::now() + LIMIT;
+    let browser = Browser::new(first_addr.clone(), bare(FIRST), deadline);
+    first_device.until(deadline);
+    begin(step, &format!("{FIRST}'s owner opens the guestbook's page from {FIRST}'s own page, and uses it."));
+    let session = page_open(&browser, &first_device.token, &name)?;
+    let deadline = Instant::now() + LIMIT;
+    browser.until(deadline);
+    first_device.until(deadline);
+    // The second ship's device signs out in this step too, within the same deadline.
+    second_device.until(deadline);
+    begin(step, &format!("the walls around the guestbook's page on {FIRST}."));
+    page_walls(&browser, &first_device, &session)?;
     first_device.sign_out();
     second_device.sign_out();
+    // Signing the owner's device out ends the page's session made from it.
+    let (status, _, _) = browser.send(&browser.app("book"), "GET", "/", &[("Cookie", &format!("ship_page={session}"))], b"")?;
+    if status != 303 {
+        return failed(format!("the guestbook's page answered {status} after the device that opened it signed out, where 303 to the ship's own page was expected"));
+    }
+    println!();
+    println!("  The owner's device signed out, and the page's session ended with it: the page now sends");
+    println!("  the browser back to {FIRST}'s own page.");
 
     println!();
     println!("Every step worked. What was shown:");
@@ -1370,9 +1453,13 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
     println!("  receipt from {SECOND}, and nothing they did was kept.");
     println!("  The guestbook's log was read as JSON, which the guestbook itself wrote, and a question in");
     println!("  JSON went to the guestbook on {SECOND} and was answered; a command sent that way did not run.");
+    println!("  The guestbook's own page, served by {FIRST} at the guestbook's own address, was opened from");
+    println!("  {FIRST}'s own page with a one-time code, signed the book and read its log; its session was");
+    println!("  refused everywhere but there, and the ship's own sign-in was refused there.");
     println!("What it does not show: these are three programs on one machine, talking over this");
     println!("machine's own loopback address. It does not show two machines, a real home router,");
-    println!("the relay carrying anything (nothing on one machine needs it), or real Urbit ID.");
+    println!("the relay carrying anything (nothing on one machine needs it), or real Urbit ID. Nor a");
+    println!("real browser: the page was loaded and used over HTTP by this program, not shown.");
 
     if options.then_stop {
         println!();
@@ -1386,6 +1473,16 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
         let addr = if *ship == FIRST { addr_of(&first_device) } else { addr.to_string() };
         println!("  {ship}: http://{addr}/ships/{}/   access code: {code}", bare(ship));
     }
+    let port = first_addr.rsplit_once(':').map(|(_, port)| port).unwrap_or_default();
+    println!("To see the guestbook's own page in a browser, open {FIRST}'s own page by its name instead:");
+    println!("  http://{}{HOST_SUFFIX}:{port}/", bare(FIRST));
+    println!("sign in there with {FIRST}'s access code, and press Open beside \"book\" under Apps. The page");
+    println!("opens at http://book-0-{}{HOST_SUFFIX}:{port}/. Names under {HOST_SUFFIX} reach this machine in most", bare(FIRST));
+    println!("browsers. A short page saying \"Opening book\" comes first and goes on to the guestbook's page by");
+    println!("itself (press \"Open the page\" if it does not). The guestbook's page shows the book live; sign it,");
+    println!("or sign with no name to see the guestbook's refusal. The page of \"{SECOND_BOOK}\" is there too, to try");
+    println!("the walls between two apps from the browser's console. Opening an app's address with no session");
+    println!("sends the browser back to {FIRST}'s own page, which may ask it to sign in again.");
     println!("To start them yourself, stop these first, then run:");
     for program in [&programs.point, &programs.first, &programs.second] {
         println!("  {}", program.command(&programs.exe));
@@ -1496,4 +1593,318 @@ fn same_file(length: u64, hash: &[u8; 32], got_length: u64, got_hash: &[u8; 32])
     println!("  Opened: {} bytes, SHA-256 {}", grouped(got_length), hex(got_hash));
     println!("  They are the same.");
     Ok(())
+}
+
+/// A browser, as far as the guestbook's page needs one: requests to the first ship's address,
+/// each naming the host it is for, so that the ship's own address and the apps' are told apart
+/// by their names alone, as a browser's requests are.
+struct Browser {
+    /// The ship's HTTP address, `127.0.0.1:<port>`.
+    addr: String,
+    /// The ship's name, without the `~`.
+    ship: &'static str,
+    /// The client, as the device's (`client`), but following no redirect: a browser's answers
+    /// are looked at as they come.
+    agent: ureq::Agent,
+    /// When the page step under way must be done by: the same deadline the step gives the
+    /// device, held to as the device's is (`limited`).
+    until: std::cell::Cell<Instant>,
+}
+
+/// What a browser sends with the form on the ship's own page that opens an app's page: under
+/// `.localhost` the two addresses are two sites, and the ship's page tells the browser to say
+/// where the form came from only to the ship itself, so `Origin` is `null`. The code is what
+/// opens the page; these say nothing the ship relies on.
+const FORM_FROM_SHIP: [(&str, &str); 5] = [
+    ("Sec-Fetch-Site", "cross-site"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Sec-Fetch-Dest", "document"),
+    ("Origin", "null"),
+    ("Content-Type", "application/x-www-form-urlencoded"),
+];
+
+impl Browser {
+    /// The ship's own host: `sampel-palnet.localhost:<port>`.
+    fn own(&self) -> String {
+        format!("{}{HOST_SUFFIX}:{}", self.ship, self.port())
+    }
+
+    /// An app's own host: `book-0-sampel-palnet.localhost:<port>`.
+    fn app(&self, agent: &str) -> String {
+        format!("{agent}-0-{}{HOST_SUFFIX}:{}", self.ship, self.port())
+    }
+
+    fn port(&self) -> &str {
+        self.addr.rsplit_once(':').map(|(_, port)| port).unwrap_or_default()
+    }
+
+    /// A browser at `addr` for `ship`, its requests done by `until`.
+    fn new(addr: String, ship: &'static str, until: Instant) -> Browser {
+        Browser { addr, ship, agent: client(ureq::AgentBuilder::new().redirects(0)), until: std::cell::Cell::new(until) }
+    }
+
+    /// Have the requests from now on done by `deadline`.
+    fn until(&self, deadline: Instant) {
+        self.until.set(deadline);
+    }
+
+    /// One request, for `host`, to the ship's address: the answer's status, its headers (names
+    /// in lower case) and its body. Made through `limited` and judged after `unless_stopped`, as
+    /// the device's requests are: the step's one deadline bounds it, and a request cut short by
+    /// Ctrl-C is the stop, not a failure.
+    fn send(&self, host: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Done<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let mut request = limited(self.agent.request(method, &format!("http://{}{path}", self.addr)), self.until.get(), self.ship)?.set("Host", host);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let result = request.send_bytes(body);
+        // Read whole, under the same limit, before anything is judged.
+        let read = |answer: ureq::Response| -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+            let status = answer.status();
+            let mut names: Vec<String> = Vec::new();
+            for name in answer.headers_names() {
+                if !names.iter().any(|seen| seen.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
+            }
+            let headers = names.iter().flat_map(|name| answer.all(name).into_iter().map(move |value| (name.to_ascii_lowercase(), value.to_string()))).collect();
+            let mut body = Vec::new();
+            answer.into_reader().take(16 << 20).read_to_end(&mut body).map_err(|e| e.to_string())?;
+            Ok((status, headers, body))
+        };
+        let answered = match result {
+            Ok(answer) | Err(ureq::Error::Status(_, answer)) => read(answer),
+            Err(e) => Err(e.to_string()),
+        };
+        unless_stopped()?;
+        answered.map_err(|why| Stop::Failed(format!("{FIRST} could not be asked for {path} at {host}: {why}")))
+    }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+    headers.iter().find(|(key, _)| key == name).map_or("", |(_, value)| value.as_str())
+}
+
+/// Page step 1: open the guestbook's page from the ship's own page, as a browser does, load it,
+/// sign the book through it, be refused through it, and read its log. Returns the session's
+/// token (never shown).
+fn page_open(browser: &Browser, device_token: &str, earlier: &str) -> Done<String> {
+    let own = browser.own();
+    let cookie = format!("ship_token={device_token}");
+    println!("  The browser opens {FIRST}'s own page at http://{own}/, signed in as its owner.");
+    let (status, headers, body) = browser.send(&own, "GET", "/", &[("Cookie", &cookie)], b"")?;
+    let html = String::from_utf8_lossy(&body).into_owned();
+    // Both forms, each to its app's own address, before anything is said of them.
+    let mut codes = Vec::new();
+    for agent in ["book", SECOND_BOOK] {
+        let action = format!("http://{}/_ship/enter", browser.app(agent));
+        let form = format!("action=\"{action}\"><input type=\"hidden\" name=\"code\" value=\"");
+        let Some(at) = html.find(&form).map(|at| at + form.len()) else {
+            return failed(format!("{FIRST}'s own page ({status}) does not offer to open the page of \"{agent}\""));
+        };
+        codes.push(html.get(at..at + 32).unwrap_or_default().to_string());
+    }
+    if html.matches("/_ship/enter\"").count() != 2 {
+        return failed(format!("{FIRST}'s own page offers to open {} pages, not two", html.matches("/_ship/enter\"").count()));
+    }
+    // And its policy lets its forms go to exactly those two addresses and its own.
+    let (book, second) = (format!("http://{}", browser.app("book")), format!("http://{}", browser.app(SECOND_BOOK)));
+    let home_policy = format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {book} {second}; frame-ancestors 'none'");
+    if header(&headers, "content-security-policy") != home_policy {
+        return failed(format!("{FIRST}'s own page has the policy \"{}\", not \"{home_policy}\"", header(&headers, "content-security-policy")));
+    }
+    let code = codes.remove(0);
+    let action = format!("{book}/_ship/enter");
+    println!("  Under Apps it lists the two guestbooks, \"book\" and \"{SECOND_BOOK}\", each with a button that sends a");
+    println!("  form to that app's own address with a one-time code, good for two minutes and only there:");
+    println!("    form action: {action}");
+    println!("    form action: {second}/_ship/enter");
+    println!("  Its policy lets its forms go to exactly those two addresses (checked, as it is printed):");
+    println!("    Content-Security-Policy: {}", header(&headers, "content-security-policy"));
+    println!("  The browser presses Open beside \"book\": POST /_ship/enter at http://{}/.", browser.app("book"));
+    let (status, headers, body) = browser.send(&browser.app("book"), "POST", "/_ship/enter", &FORM_FROM_SHIP, format!("code={code}").as_bytes())?;
+    let set = header(&headers, "set-cookie").to_string();
+    let token = set.strip_prefix("ship_page=").and_then(|rest| rest.split(';').next()).unwrap_or_default().to_string();
+    let arrival = String::from_utf8_lossy(&body).into_owned();
+    if status != 200 || token.len() != 64 || !arrival.contains("http-equiv=\"refresh\" content=\"0; url=/\"") {
+        return failed(format!("the guestbook's address answered the code with {status}: {}", arrival.trim()));
+    }
+    println!("  Answered {status} with a short page at the guestbook's own address, which goes on to the page by");
+    println!("  itself, and a session of its own for that address alone. The browser sends the session with the");
+    println!("  request that page makes, since it comes from the app's own address:");
+    println!("    Set-Cookie: {}", set.replace(&token, "(the session's token)"));
+    let session = format!("ship_page={token}");
+    let (status, headers, body) = browser.send(&browser.app("book"), "GET", "/", &[("Cookie", &session)], b"")?;
+    if status != 200 || !String::from_utf8_lossy(&body).contains("<title>Guestbook</title>") {
+        return failed(format!("the guestbook's page was asked for and answered {status}"));
+    }
+    if header(&headers, "content-security-policy") != PAGE_POLICY {
+        return failed(format!("the guestbook's page has the policy \"{}\", not the page policy", header(&headers, "content-security-policy")));
+    }
+    println!("  The page itself (GET /, {status}, {}, {} bytes), under the page policy (checked, as it is printed):", header(&headers, "content-type"), body.len());
+    println!("    Content-Security-Policy: {}", header(&headers, "content-security-policy"));
+    println!("  The page policy restricts scripts, styles, images, fonts, frames, fetches and forms by CSP");
+    println!("  source matching, disables workers, and asks the browser to block WebRTC. A browser that does");
+    println!("  not enforce that directive leaves WebRTC unrestricted, and the Chromium this was tried in did");
+    println!("  not enforce it: there a page could begin WebRTC connectivity checks, which can reach an address");
+    println!("  the page names. On a page served over plain HTTP, source matching also permits requests to the");
+    println!("  same host name over HTTPS. The page cannot be put in a frame. It can");
+    println!("  still send the browser itself to another address, as any link does, and such a move can carry");
+    println!("  information in the address: that is not sealed here.");
+    for path in ["/app.js", "/style.css", "/lib/ship.js"] {
+        let (status, headers, body) = browser.send(&browser.app("book"), "GET", path, &[("Cookie", &session)], b"")?;
+        if status != 200 {
+            return failed(format!("the guestbook's page file {path} was asked for and answered {status}"));
+        }
+        println!("    {path}: {status}, {}, {} bytes", header(&headers, "content-type"), body.len());
+    }
+    let origin = format!("http://{}", browser.app("book"));
+    let script = [("Cookie", session.as_str()), ("Sec-Fetch-Site", "same-origin"), ("Origin", origin.as_str()), ("Content-Type", "application/json")];
+    let signature = format!(r#"{{"signature": {{"name": "signed through the page (after {earlier})"}}}}"#);
+    println!("  The page's script signs the book: POST /_ship/api/guestbook/Sign at its own address:");
+    println!("    {signature}");
+    let (status, headers, body) = browser.send(&browser.app("book"), "POST", "/_ship/api/guestbook/Sign", &script, signature.as_bytes())?;
+    let words = String::from_utf8_lossy(&body).into_owned();
+    let number = serde_json::from_str::<serde_json::Value>(&words).ok().and_then(|signed| signed["number"].as_str().and_then(|number| number.parse::<u64>().ok()));
+    let Some(number) = number.filter(|_| status == 200) else {
+        return failed(format!("the guestbook's page could not sign the book: {status} ({}), {}", header(&headers, "content-type"), words.trim()));
+    };
+    println!("  Its answer ({status}, {}):", header(&headers, "content-type"));
+    println!("    {words}");
+    println!("  And signs with no name, which the guestbook turns down, saying why:");
+    let (status, headers, body) = browser.send(&browser.app("book"), "POST", "/_ship/api/guestbook/Sign", &script, br#"{"signature": {"name": ""}}"#)?;
+    let words = String::from_utf8_lossy(&body).into_owned();
+    if status != 422 || !words.contains("\"no-name\"") {
+        return failed(format!("the guestbook's page signed with no name and was answered {status}, {}", words.trim()));
+    }
+    println!("  Its answer ({status}, {}):", header(&headers, "content-type"));
+    println!("    {words}");
+    let path = format!("/_ship/api/guestbook/log/entries?after={}", number.saturating_sub(1));
+    let (status, _, body) = browser.send(&browser.app("book"), "GET", &path, &[("Cookie", &session)], b"")?;
+    let words = String::from_utf8_lossy(&body).into_owned();
+    let page: serde_json::Value = serde_json::from_str(&words).unwrap_or_default();
+    if status != 200 || page["entries"][0]["value"]["number"].as_str() != Some(number.to_string().as_str()) {
+        return failed(format!("the guestbook's log was read through the page and answered {status}, {}", words.trim()));
+    }
+    println!("  The page follows the book's log the same way: GET {path} gives");
+    println!("    {words}");
+    println!("  The guestbook sees each of these as its owner's: the page is the owner's hands inside this one app.");
+    Ok(token)
+}
+
+/// Page step 2: the walls. The page's session at the ship's own address, at another app's
+/// address, and at a ship's route under the page's own address; the ship's own sign-in at the
+/// page's address; a request from another site; and another app's method.
+fn page_walls(browser: &Browser, device: &Device, token: &str) -> Done<()> {
+    let session = format!("ship_page={token}");
+    let ship_cookie = format!("ship_token={}", device.token);
+    let origin = format!("http://{}", browser.app("book"));
+    let own_page = [("Cookie", session.as_str()), ("Sec-Fetch-Site", "same-origin"), ("Origin", origin.as_str()), ("Content-Type", "application/json")];
+    let expect = |what: &str, got: u16, want: u16, said: &str| -> Done<()> {
+        if got != want {
+            return failed(format!("{what} was expected to be answered {want}, and was answered {got}"));
+        }
+        println!("  {what}: {got}, {said}.");
+        Ok(())
+    };
+    let (status, _, _) = browser.send(&browser.own(), "GET", "/devices", &[("Cookie", &session)], b"")?;
+    expect(&format!("The page's session at {FIRST}'s own address, GET /devices"), status, 401, "not signed in")?;
+    let (status, headers, _) = browser.send(&browser.app(SECOND_BOOK), "GET", "/", &[("Cookie", &session)], b"")?;
+    expect(&format!("The page's session at the other guestbook's address, {}", browser.app(SECOND_BOOK)), status, 303, &format!("sent to {} to be opened from there", header(&headers, "location")))?;
+    let (status, _, body) = browser.send(&browser.app("book"), "GET", "/devices", &[("Cookie", &session)], b"")?;
+    let page_itself = String::from_utf8_lossy(&body).contains("<title>Guestbook</title>");
+    expect("The ship's route GET /devices at the page's own address", status, 200, if page_itself { "the page's own index, not the ship's list of devices: nothing of the ship is here" } else { "not the page" })?;
+    if !page_itself {
+        return failed("GET /devices at the page's address answered something that is not the page's own index");
+    }
+    let (status, _, _) = browser.send(&browser.app("book"), "POST", "/signout", &own_page, b"")?;
+    expect("POST /signout at the page's own address", status, 405, "no such thing here, and the device stays signed in")?;
+    let (status, _, _) = browser.send(&browser.app("book"), "GET", "/", &[("Cookie", &ship_cookie)], b"")?;
+    expect(&format!("{FIRST}'s own sign-in (its cookie) at the page's address"), status, 303, "not signed in there")?;
+    let bearer = format!("Bearer {}", device.token);
+    let (status, _, _) = browser.send(&browser.app("book"), "POST", "/_ship/api/guestbook/Lookup", &[("Authorization", &bearer), ("Content-Type", "application/json")], b"{}")?;
+    expect("The owner's device token at the page's address", status, 401, "a token is no way in here")?;
+    let elsewhere = [("Cookie", session.as_str()), ("Sec-Fetch-Site", "cross-site"), ("Origin", "http://elsewhere.example"), ("Content-Type", "application/json")];
+    let (status, _, _) = browser.send(&browser.app("book"), "POST", "/_ship/api/guestbook/Sign", &elsewhere, br#"{"signature": {"name": "from elsewhere"}}"#)?;
+    expect("A call to the page's door sent by another site, with the page's cookie", status, 403, "it did not come from the page itself")?;
+    let held = device.signatures(SECOND_BOOK)?;
+    let (status, _, _) = browser.send(&browser.app("book"), "POST", &format!("/agents/{SECOND_BOOK}/api/guestbook/Sign"), &own_page, br#"{"signature": {"name": "into the other book"}}"#)?;
+    expect(&format!("The other guestbook's Sign through the page, POST /agents/{SECOND_BOOK}/api/guestbook/Sign"), status, 405, "there is no other agent here")?;
+    if device.signatures(SECOND_BOOK)? != held {
+        return failed("the other guestbook took a signature sent through the first one's page");
+    }
+    println!("  The other guestbook still holds {}: nothing reached it.", signatures(held));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// The tests here that look at `STOPPING`, one at a time, so that one setting it never
+    /// changes what another sees.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// `STOPPING` put back as it was when this goes, however the test ends.
+    struct Unstopped;
+
+    impl Drop for Unstopped {
+        fn drop(&mut self) {
+            STOPPING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Accept one connection on `listener` and read what comes first of the request, or give up
+    /// after half a minute: a peer that waited without end for a client that never came would
+    /// hold its test, and the lock the tests here share, for good.
+    fn take_request(listener: &TcpListener) -> Option<std::net::TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return None,
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut head = [0u8; 4096];
+        let _ = stream.read(&mut head);
+        Some(stream)
+    }
+
+    #[test]
+    fn a_sign_out_given_a_deadline_already_past_sends_no_request() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let device = Device { agent: Device::agent(), ship: "~zod", base: format!("http://{addr}/ships/zod"), token: "t".repeat(64), until: std::cell::Cell::new(Instant::now()) };
+        device.sign_out();
+        // Had it asked, its connection would be waiting here already: connecting to this
+        // machine is done before a request's first byte is written.
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "the sign-out reached the listener");
+    }
+
+    #[test]
+    fn a_browser_request_cut_short_by_ctrl_c_is_the_stop() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _unstopped = Unstopped;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Ctrl-C comes once the request has reached the other end, which then hangs up: the
+        // request fails, and the failure is the stop.
+        let peer = std::thread::spawn(move || {
+            let Some(stream) = take_request(&listener) else { return false };
+            STOPPING.store(true, Ordering::SeqCst);
+            drop(stream);
+            true
+        });
+        let browser = Browser::new(addr.to_string(), "zod", Instant::now() + LIMIT);
+        let answer = browser.send("zod.localhost:1", "GET", "/", &[], b"");
+        assert!(peer.join().unwrap(), "the request never reached the other end");
+        assert!(matches!(answer, Err(Stop::Interrupted)), "a request cut short by Ctrl-C was judged as a failure");
+    }
 }

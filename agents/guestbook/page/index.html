@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Guestbook</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<main>
+<h1>Guestbook</h1>
+<p id="state" class="muted">Reading the book.</p>
+<form id="sign">
+<label for="name">Your name</label>
+<input id="name" name="name" maxlength="200" autocomplete="name">
+<button type="submit">Sign the book</button>
+</form>
+<p id="said" role="status"></p>
+<h2>Signatures</h2>
+<ol id="signatures"></ol>
+<p><button id="leave" type="button">Leave this page</button></p>
+</main>
+</body>
+</html>

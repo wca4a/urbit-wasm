@@ -1011,3 +1011,77 @@ fn the_follow_example_prints_each_signature_and_signs_out() {
     assert!(ran.out.contains("could not be written as JSON: its state is not a book"), "{}\n{}", ran.out, ran.err);
     assert!(rt.devices("~zod").unwrap().is_empty(), "the device was left signed in");
 }
+
+/// A server with a host suffix in front of a runtime holding `~zod`, with the guestbook as
+/// `book` (which has a page) and one signature in it, and a page session for it opened as the
+/// ship's own page opens one; and the app's origin and the session's token.
+fn page_live(label: &str) -> (Live, String, String) {
+    let live = Live::new(label, ServerConfig { ship_host_suffix: Some(".localhost".into()), ..ServerConfig::default() });
+    let book = live.rt.add_module(&wasm("guestbook")).unwrap();
+    live.rt.install("~zod", "book", &book, &guestbook_manifest()).unwrap();
+    assert!(matches!(live.rt.call_method("~zod", "book", "guestbook", "Sign", br#"{"signature": {"name": "before the page"}}"#, Encoding::Json), Ok(Called::Reply(_))));
+    let (_, device) = live.rt.sign_in_once("~zod", &live.code(), "a browser").unwrap();
+    let codes = live.rt.page_codes("~zod", device.id, &["book".to_string()]).unwrap();
+    let token = live.rt.page_enter("~zod", "book", codes[0].as_deref().unwrap()).unwrap().unwrap();
+    let origin = format!("http://book-0-zod.localhost:{}", live.server.addr().port());
+    (live, origin, token)
+}
+
+#[test]
+fn a_page_calls_its_own_agent_through_ship_here() {
+    if !node_here() {
+        return;
+    }
+    let (live, origin, token) = page_live("page-here");
+    script(
+        "test/page.mjs",
+        &[("SHIP_PAGE_ORIGIN", origin), ("SHIP_PAGE_TOKEN", token)],
+        &[
+            "calls-go-to-the-pages-own-address-without-a-token",
+            "the-generated-client-takes-a-page-ship",
+            "logs-through-the-page",
+            "a-page-ship-has-no-at-and-no-sign-out",
+            "no-session-is-not-signed-in",
+            "the-origin-is-the-pages-own-or-none",
+            "a-page-on-plain-http-posts-with-its-own-origin",
+            "leaving-ends-the-session",
+        ],
+    );
+    assert!(live.rt.page_sessions("~zod").unwrap().is_empty());
+}
+
+#[test]
+fn the_guestbook_page_script_runs_with_a_stand_in_for_the_document() {
+    if !node_here() {
+        return;
+    }
+    let (live, origin, token) = page_live("page-script");
+    // A second book, empty, with a session of its own.
+    let book = live.rt.add_module(&wasm("guestbook")).unwrap();
+    live.rt.install("~zod", "empty", &book, &guestbook_manifest()).unwrap();
+    let (_, device) = live.rt.sign_in_once("~zod", &live.code(), "another browser").unwrap();
+    let codes = live.rt.page_codes("~zod", device.id, &["empty".to_string()]).unwrap();
+    let empty = live.rt.page_enter("~zod", "empty", codes[0].as_deref().unwrap()).unwrap().unwrap();
+    let empty_origin = format!("http://empty-0-zod.localhost:{}", live.server.addr().port());
+    script(
+        "test/guestbook-page.mjs",
+        &[("SHIP_PAGE_ORIGIN", origin), ("SHIP_PAGE_TOKEN", token), ("SHIP_EMPTY_ORIGIN", empty_origin), ("SHIP_EMPTY_TOKEN", empty)],
+        &["an-empty-book-shows-as-empty", "the-book-as-it-is", "signing-shows-the-signature-live", "a-refusal-is-shown-as-its-sentence", "a-failed-leave-keeps-following", "a-failed-first-read-still-follows", "a-read-that-cannot-pass-is-shown-and-not-tried-again", "after-a-failed-read-an-empty-book-shows-as-empty", "a-503-reached-by-a-redirect-is-shown-and-not-tried-again", "a-read-that-met-no-answer-is-tried-again", "a-number-past-two-to-the-53-shows-as-written", "leaving-ends-it"],
+    );
+    assert!(live.rt.page_sessions("~zod").unwrap().iter().all(|(agent, _, _)| agent == "empty"));
+}
+
+#[test]
+fn the_guestbook_pages_scripts_are_the_client_with_its_types_taken_out() {
+    if !node_here() {
+        return;
+    }
+    // The documented command, run again into a fresh directory: the same bytes as the page carries.
+    let dir = TempDir::new("stripped");
+    let page = workspace().join("agents/guestbook/page/lib");
+    for (from, to) in [("ship.ts", "ship.js"), ("generated/guestbook.ts", "guestbook.js")] {
+        let out = dir.0.join(to);
+        node(&[&os("tools/strip.mjs"), &os(from), out.as_os_str()], &[]);
+        assert_eq!(fs::read(&out).unwrap(), fs::read(page.join(to)).unwrap(), "{to} is not what the command makes from {from}: run it again (see the README, An app's page)");
+    }
+}

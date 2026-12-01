@@ -6,6 +6,9 @@
 //! It serves two interfaces: `guestbook` (signatures, with a log whose checkpoint is the whole
 //! book) and `visits` (a log that is a history). It calls other guestbooks, on this ship and on
 //! others, through the same description.
+//!
+//! It also carries a small web page (`page/`), which the ship serves at the guestbook's own
+//! address: the book's signatures, live, and a form to sign it.
 
 use ship_sdk::api::{fault, CallError, Fault};
 use ship_sdk::pbjson_types::Empty;
@@ -13,6 +16,9 @@ use ship_sdk::prost::Message;
 use ship_sdk::{ask, invocation, kv, Receipt};
 
 ship_sdk::include_api!();
+
+// The page in `page/`, packed by the build script, travels in the module.
+ship_sdk::include_page!();
 
 use api::guestbook::_interfaces::{guestbook_api, visits_api};
 use api::guestbook::{

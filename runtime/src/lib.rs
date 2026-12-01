@@ -17,6 +17,7 @@ pub mod pretend;
 pub mod chain;
 pub mod replica;
 pub mod moon;
+pub mod page;
 pub mod seal;
 pub mod server;
 mod ship;
@@ -325,6 +326,10 @@ pub struct Config {
     /// section, see `api`). An install whose module carries a larger one is refused. Held to
     /// `api::MOST_API_BYTES` when the runtime opens.
     pub max_api_bytes: usize,
+    /// The largest page an agent's module may carry (its `ship.page.v1` section, see `page`). An
+    /// install whose module carries a larger one is refused. Held to `max_module_bytes` when the
+    /// runtime opens.
+    pub max_page_bytes: usize,
     pub durability: Durability,
     pub limits: Limits,
     /// The key everything this runtime keeps on disk for its ships is encrypted under: each
@@ -432,6 +437,7 @@ impl Default for Config {
             max_asks_waiting: 256,
             max_receipt_reply_bytes: 16 << 10,
             max_api_bytes: 256 << 10,
+            max_page_bytes: ship_proto::page::DEFAULT_MAX_PAGE_BYTES,
             durability: Durability::Full,
             limits: Limits {
                 max_key_bytes: 1024,
@@ -605,6 +611,10 @@ pub(crate) struct AgentModule {
     /// `ship.api.v1` section, none, or why the section is unusable (see `api::section`). Kept so
     /// that installing a module already compiled needs no fresh read of its blob.
     pub api: Result<Option<Vec<u8>>, String>,
+    /// What the module's verified bytes held of a page when it was compiled: a page that follows
+    /// the rules, none, or why its `ship.page.v1` section cannot be used (see `page::found`).
+    /// Only that is kept, not the page.
+    pub page: Result<bool, String>,
 }
 
 struct Slot {
@@ -652,6 +662,8 @@ pub(crate) struct Inner {
     /// Modules' descriptions of their interfaces, built when first asked for (see `api::Cache`).
     /// Nothing is read or built while this is held.
     described: Mutex<api::Cache>,
+    /// Apps' pages read from their modules (see `page::Cache`).
+    pages: Mutex<page::Cache>,
     slots: Mutex<HashMap<String, SlotRef>>,
     /// Ships that are open or being opened. Its size never exceeds `max_awake`.
     ///
@@ -1528,6 +1540,7 @@ impl Runtime {
         cfg.max_ask_bytes = cfg.max_ask_bytes.min(store::MOST_ASK_BYTES);
         cfg.max_answer_bytes = cfg.max_answer_bytes.min(store::MOST_ANSWER_BYTES);
         cfg.max_api_bytes = cfg.max_api_bytes.min(api::MOST_API_BYTES);
+        cfg.max_page_bytes = cfg.max_page_bytes.min(cfg.max_module_bytes);
         let dir_lock = lock_data_dir(data_dir)?;
         // Taken out of the configuration, which is kept and can be read back and printed.
         let check = data_dir.join("storage.check");
@@ -1589,6 +1602,7 @@ impl Runtime {
                 exporting_done: Condvar::new(),
                 modules: Mutex::new(Modules::default()),
                 described: Mutex::new(api::Cache::default()),
+                pages: Mutex::new(page::Cache::default()),
                 module_loaded: Condvar::new(),
                 slots: Mutex::new(HashMap::new()),
                 awake: Mutex::new(HashMap::new()),
@@ -1814,17 +1828,79 @@ impl Runtime {
     /// A module that describes its interfaces (`api`) is checked first: the description must
     /// follow the rules, and every interface it describes must be one the manifest provides.
     /// Otherwise the install is refused with `Error::BadModule`, and nothing changes.
+    ///
+    /// A module that carries a page (`page`) is checked too, and refused the same way when the
+    /// page breaks a rule. When the kernel takes the install, the ship notes in the same
+    /// transaction whether the agent now has a page; an agent given a module without one loses
+    /// its page's sessions and codes there and then. The ship's first module with a page makes
+    /// the tables for pages in that transaction (the file becomes version 14, about 24 KiB more);
+    /// a ship with no room for them refuses the install as it refuses any growth
+    /// (`Rejection::Limit`), and nothing changes.
     pub fn install(&self, ship: &str, agent: &str, module_hash: &str, manifest: &Manifest) -> Result<(), Error> {
         check_agent_name(agent)?;
         let module = self.inner.module(module_hash)?;
         require_exports(&module, &["handle"])?;
         api::check_install(&module.api, manifest)?;
+        page::check_install(&module.page)?;
+        let has_page = module.page == Ok(true);
         let install = Install { agent: agent.into(), module: module_hash.into(), manifest: Some(manifest.clone()) };
         let request = AdminRequest { op: Some(Op::Install(install)) };
         self.inner.with_ship(ship, |ship| {
-            let reply = ship.admin(&self.inner, &request, true)?;
+            // For a module with a page: whether the module being replaced is KNOWN to carry a page
+            // (from what the runtime holds of that verified module, or by reading it): then a
+            // page-to-page replacement keeps the agent's sessions, and when that cannot be
+            // established they are cleared. And, when the apps with pages are at their limit,
+            // which listings are CONFIRMED stale (dropped to make room). What the ship cannot
+            // confirm, it does not act on. Nothing of this is asked for a module without a page.
+            let (kept, stale) = if has_page {
+                let kept = match ship.module_of(&self.inner, agent) {
+                    Ok(Some(hash)) => self.inner.module(&hash).is_ok_and(|module| module.page == Ok(true)),
+                    Ok(None) | Err(_) => false,
+                };
+                (kept, self.stale_page_listings(ship, agent)?)
+            } else {
+                (false, Vec::new())
+            };
+            let reply = ship.admin_then(&self.inner, &request, true, |conn| store::page_agent_set(conn, agent, has_page, kept, &stale, page::MOST_PAGE_AGENTS))?;
             if reply.ok { Ok(()) } else { Err(Error::InstallRefused(reply.error)) }
         })
+    }
+
+    /// When `agent` is not listed as having a page and the ship already lists as many as it may,
+    /// the listings CONFIRMED stale: agents for which the kernel gives the bundled kernel's own
+    /// answer that no agent of that name is installed (`page::kernel_has_no_agent`; listings an
+    /// import brought in for agents not installed among them), and agents whose module was read
+    /// and carries no page. Empty otherwise. Any other denial (a ship's own kernel may deny for
+    /// reasons of its own), and any failure (the kernel's question fails, or the module cannot be
+    /// read), is an answer that cannot be had: the listing stays.
+    fn stale_page_listings(&self, ship: &mut Ship, agent: &str) -> Result<Vec<String>, Error> {
+        let listed = {
+            let conn = lock(&ship.conn);
+            if store::page_listed(&conn, agent)? {
+                return Ok(Vec::new());
+            }
+            store::page_agents(&conn, page::MOST_PAGE_AGENTS)?
+        };
+        if listed.len() < page::MOST_PAGE_AGENTS {
+            return Ok(Vec::new());
+        }
+        let mut stale = Vec::new();
+        for other in listed {
+            let confirmed = match ship.module_or_denial(&self.inner, &other) {
+                Ok(Err(reason)) => reason == page::kernel_has_no_agent(&other),
+                Ok(Ok(hash)) => self.inner.module(&hash).is_ok_and(|module| module.page == Ok(false)),
+                Err(_) => false,
+            };
+            if confirmed {
+                stale.push(other);
+            }
+        }
+        Ok(stale)
+    }
+
+    /// Whether this runtime holds a ship of this name (its file is there). Nothing is opened.
+    pub(crate) fn holds(&self, ship: &str) -> bool {
+        canonical_ship(ship).is_ok_and(|name| self.inner.ship_path(&name).exists())
     }
 
     /// Deliver a command from the ship's owner, then run events that are waiting on the ship:
@@ -3236,7 +3312,8 @@ impl Inner {
             return Err(Error::BadModule("missing exported memory".into()));
         }
         let api = api::section(wasm, self.cfg.max_api_bytes).map(|found| found.map(<[u8]>::to_vec));
-        let compiled = AgentModule { pre: self.linker.instantiate_pre(&module).map_err(bad)?, api };
+        let page = page::found(wasm, self.cfg.max_page_bytes);
+        let compiled = AgentModule { pre: self.linker.instantiate_pre(&module).map_err(bad)?, api, page };
         require_exports(&compiled, &["alloc"])?;
         Ok(compiled)
     }
@@ -3412,6 +3489,8 @@ impl Inner {
         } else {
             store::open_switching(&self.ship_path(name), self.cfg.durability, self.cfg.max_ship_bytes, &self.file_key(name)).map_err(Woken::Failed)?
         };
+        // A file with the tables for apps' pages or without: either opens as it is, and nothing
+        // is written to it here.
         store::check_meta(&conn, name).map_err(Woken::Failed)?;
         let hash = store::kernel(&conn).map_err(Woken::Failed)?;
         let kernel = if compiled_only {

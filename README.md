@@ -5,7 +5,8 @@ process. Each ship is one SQLite file, a kernel, and agents, all WASM modules
 written in Rust.
 
 Experimental. There is a runtime, a kernel, logs that agents can follow, an
-HTTP server that lets an app or a browser sign in to a ship, a store of files
+HTTP server that lets an app or a browser sign in to a ship and serves an
+app's own web page from its module at an address of its own, a store of files
 of any size on each ship for the owner's devices, and an encrypted link over
 which ships send each other commands, ask each other questions, follow each
 other's logs, and fetch each other's files.
@@ -198,11 +199,11 @@ against what the first ship's owner was told the counter stands at, and how
 long the question took printed), a question to an interface not open to
 questions refused in the second ship's own words with the first ship's reason,
 and a command sent with its reply wanted coming back with the reply on its
-receipt (checked to be one more than the answer). Three more steps, numbered on
-their own after those eight, show the guestbook, an agent whose interfaces are
-written down once in a proto file (see Describing an agent's interface): the
-first ship's owner calls a command and a question of it through the JSON door,
-the JSON sent and received printed (each answer checked to be 200 and
+receipt (checked to be one more than the answer). Three more steps, numbered
+on their own after those eight, show the guestbook, an agent whose interfaces
+are written down once in a proto file (see Describing an agent's interface):
+the first ship's owner calls a command and a question of it through the JSON
+door, the JSON sent and received printed (each answer checked to be 200 and
 `application/json` as received, and the question to find the signature the
 command made), and the first ship's guestbook puts a typed question to the
 second ship's, whose answer it decodes (checked to be the signature the second
@@ -214,26 +215,50 @@ to be the second ship's signature), and a command sent that way is turned down
 there without running (409, `ship.wrong-kind`, and the second ship's book
 checked to hold as many signatures after as before). Each ship is given the
 guestbook in the first step, after its two agents are installed and said, and
-before it starts.
-Each step says what it is doing, and says no more than it has checked: each
-message carries a word for this run and is reported with the number of the
-entry it became in the other ship's journal. The three command lines are
-printed as they could be typed. Waiting for a program to print something, and
-for a message to arrive, gives up after a minute; refusing, allowing and
-moving the file give up after a minute and two seconds for each MiB of it;
-each says what it waited for. Reading the answer to each HTTP request it
-makes (its headers and body, an error's body included) is given at most what
-is left of its step's time. Connecting has a fixed limit of its own, so it
-can take a step past its time by up to 5 seconds; and each write of a request
-is limited by what was left when it connected, the same limit for every write,
-set once, so a request that keeps writing slowly can go on past it. Every
-request is to one of its own programs on this machine. Ctrl-C is looked at
-before and after each request (signing out looks before and not after), while
-a file is read, between the pieces of a file, and in every wait. A request
-that went wrong with Ctrl-C already in is reported as the stop, since Ctrl-C
-stops the ships too and the two cannot be told apart; a step that failed with
-no Ctrl-C keeps its words. Then it leaves the three running, prints each
-ship's address and access code for a browser, and stops them on Ctrl-C
+before it starts; the first ship is given it a second time, as `visitors`, so
+that it has two apps with a page. Two more steps, numbered on their own after
+those, show the guestbook's own web page (see An app's page), which the first
+ship serves at `book-0-sampel-palnet.localhost`: the ships are started with
+`--host-suffix .localhost`. The walk-through acts as a browser over HTTP,
+sending the headers a browser sends and naming each host as a browser does. In
+the first it opens the first ship's own page signed in as its owner, finds the
+two apps listed with their forms and the policy that lets the forms go to
+exactly those two addresses (both forms, and that policy exactly, checked
+before it says so), presses Open beside `book` (the form sent with a one-time
+code, sent as a browser under `.localhost` sends it, from another site, and
+answered 200 with a short page at the app's address that sets the session's
+cookie, whose token is not shown, and goes on to the page by itself), loads
+the page (its policy checked to be exactly the page policy) and three of its
+files, signs the book through the page's door, is refused when signing with no
+name (`no-name`), and reads the signature back from the log through the page.
+In the second it tries the walls: the page's session at the ship's own address
+(401) and at the other app's address (303 to the ship's page), the ship's
+route `/devices` at the page's address (the page's own index, not the ship's
+list), `POST /signout` there (405), the ship's own cookie there (303) and the
+owner's token (401), a call sent from another site with the page's cookie
+(403), and the other guestbook's `Sign` through the page (405, and the other
+book checked to hold as many signatures after as before). Signing the owner's
+device out at the end ends the page's session too, which it checks. Each step
+says what it is doing, and says no more than it has checked: each message
+carries a word for this run and is reported with the number of the entry it
+became in the other ship's journal. The three command lines are printed as
+they could be typed. Waiting for a program to print something, and for a
+message to arrive, gives up after a minute; refusing, allowing and moving the
+file give up after a minute and two seconds for each MiB of it; each says what
+it waited for. Reading the answer to each HTTP request it makes (its headers
+and body, an error's body included) is given at most what is left of its
+step's time. Connecting has a fixed limit of its own, so it can take a step
+past its time by up to 5 seconds; and each write of a request is limited by
+what was left when it connected, the same limit for every write, set once, so
+a request that keeps writing slowly can go on past it. Every request is to one
+of its own programs on this machine. Ctrl-C is looked at before and after each
+request (signing out looks before and not after), while a file is read,
+between the pieces of a file, and in every wait. A request that went wrong
+with Ctrl-C already in is reported as the stop, since Ctrl-C stops the ships
+too and the two cannot be told apart; a step that failed with no Ctrl-C keeps
+its words. Then it leaves the three running, prints each ship's address and
+access code for a browser, and the address to open in a browser to see the
+guestbook's page and what to press there, and stops them on Ctrl-C
 (`--then-stop` stops them at once instead); stopping a program is a kill and
 then a wait for it to end, which has no time limit. A second run on the same
 directory reuses the ships. A run takes a lock on its directory, so two runs
@@ -424,7 +449,8 @@ source rather than something the tests prove.
 | `runtime/src/whereabouts.rs` | A ship's signed record of where it is, and the one check of such a record |
 | `runtime/src/lookup.rs` | Lookup points: being one, finding the one for a galaxy, asking it where a ship is, and announcing this runtime's ships to it |
 | `runtime/src/relay.rs` | The relay: the framing of relayed packets, the socket wrapper (sessions and made-up addresses at a ship, carrying at a point), and the point's sessions and byte allowances |
-| `runtime/src/server.rs` | The HTTP server for apps and browsers |
+| `runtime/src/server.rs` | The HTTP server for apps and browsers, apps' own addresses among it |
+| `runtime/src/page.rs` | Apps' pages: the check of a module's `ship.page.v1` section at install, the cache of pages read, and the codes and sessions that open a page |
 | `runtime/src/api.rs` | Descriptions of agents' interfaces: reading and checking a module's `ship.api.v1` section, the cache of built descriptions, typed calls as the owner (`call_method`), and the JSON door's logic |
 | `runtime/src/pretend.rs` | Ships' keys from a list in a file, in place of Urbit ID, for trying things out |
 | `runtime/src/bin/serve.rs` | Command-line wrapper around the HTTP server, with a demo ship; `serve/two_ships.rs` is the two-ship walk-through, and `serve/said.rs` the lines it reads back from the programs it starts |
@@ -433,6 +459,8 @@ source rather than something the tests prove.
 | `runtime/tests/files.rs` | Integration tests of files on the ship |
 | `runtime/tests/lookup.rs` | Integration tests of finding ships through lookup points |
 | `runtime/tests/serve.rs` | Tests of the `serve` program, run as a process of its own |
+| `runtime/tests/pages.rs` | Integration tests of apps' pages: the section's checks at install, apps' addresses, opening a page, and every rule of the walls, over HTTP |
+| `runtime/src/page_tests.rs` | Tests of a ship's file of schema 13 brought up to 14, and of what an import takes of pages, inside the crate |
 | `runtime/tests/api.rs` | Integration tests of described interfaces: the guestbook and the kit through the runtime and across two ships, the install check, the JSON the generated code reads and writes, and the JSON door |
 | `runtime/src/api_tests.rs` | Tests of the cache's order and what it keeps, an agent whose description was never checked, a module replaced between a call's lookup and its run, and the door's statuses for faults, inside the crate |
 | `runtime/src/log_json_tests.rs` | Tests of a described interface's log in JSON (`ship.render` through the owner's read, the two routes, the halving of render calls and its bound, what each request holds and gives back) and of a question in JSON to another ship, with real runtimes, inside the crate so that the requests waiting can be counted and a render held |
@@ -442,11 +470,13 @@ source rather than something the tests prove.
 | `kernel/src/lib.rs` | The default kernel: agent registry and routing policy |
 | `proto/ship.proto` | Every message: runtime and kernel, runtime and agent, client and ship, ship and ship |
 | `proto/src/lib.rs` | The generated messages; `interface_of_service`, the one rule turning a service's name into an interface's; and `is_agent_name`, the one rule for an agent's name, used by the runtime and the client generator |
-| `sdk/src/lib.rs` | Guest-side bindings, and the `agent!` and `typed_agent!` macros |
+| `sdk/src/lib.rs` | Guest-side bindings, and the `agent!`, `typed_agent!` and `include_page!` macros |
 | `sdk/src/api.rs` | What generated code stands on: the envelope, `CallError`, typed batches of a log, reading and writing bodies (JSON among them), and the dispatch behind `typed_agent!` |
 | `sdk/src/api/tests.rs` | Tests of the SDK's parts that call no host function (receipts, replies, rendering a log, the compile-time check), run on the machine doing the build |
 | `sdk-build/src/lib.rs` | The code generator: checks a description's files, writes the typed Rust and the description (`ship-sdk-build`) |
 | `sdk-build/src/tests.rs` | Tests of the generator, over proto files written in the tests, and of agents it generated for, built for wasm32 outside the workspace |
+| `proto/src/page.rs` | The rules an app's page must follow, read from a module's `ship.page.v1` section: shared by the runtime's install check and the build helper (the `page` feature) |
+| `sdk-build/src/page.rs` | The build helper that packs a directory into an app's page (`ship_sdk_build::Page`) |
 | `proto/src/describe.rs` | The rules a description must follow, read from a module's `ship.api.v1` section: shared by the runtime's install check and the client generator (the `describe` feature) |
 | `client-gen/src/lib.rs` | The client generator: checks a description and writes an agent's TypeScript (`ship-client-gen`) |
 | `client-gen/src/main.rs` | Its command line |
@@ -460,9 +490,10 @@ source rather than something the tests prove.
 | `clients/ts/examples/guestbook.ts` | An example script using the guestbook's client |
 | `clients/ts/examples/follow.ts` | An example script following the guestbook's log, printing each signature as it arrives |
 | `clients/ts/test/` | The scripts Node runs for `runtime/tests/client_ts.rs`, and the type checks (`types.ts`) |
+| `clients/ts/tools/strip.mjs` | Makes JavaScript a page can load from one of the client's TypeScript files, with Node alone |
 | `runtime/tests/client_ts.rs` | Tests of the TypeScript client under Node against a real server, and its type checks with the pinned TypeScript |
 | `agents/counter`, `agents/tally` | Toy agents. `counter` keeps counters, publishes a log, and answers questions with its read handler; `tally` reads and sends to `counter`, follows logs, takes receipts, asks questions of other ships and takes their answers |
-| `agents/guestbook` | A typed agent: its interfaces are in `api/guestbook.proto`, and its handlers, calls, logs and JSON are generated from it (see Describing an agent's interface) |
+| `agents/guestbook` | A typed agent: its interfaces are in `api/guestbook.proto`, and its handlers, calls, logs and JSON are generated from it (see Describing an agent's interface); its own web page is in `page/` (see An app's page) |
 | `agents/kit` | A typed agent for the tests, made of the awkward cases the generated code must compile for |
 
 The workspace's default members are `runtime`, `urbit-id`, `proto`, `sdk`,
@@ -774,6 +805,8 @@ file question, or a question from another ship.
   what the code generated for it stands on: see Describing an agent's
   interface. `prost`, `pbjson`, `pbjson_types` (the well-known types), `serde`
   and `serde_json` are re-exported for the generated code.
+- `include_page!()` embeds the page `ship_sdk_build::Page` packed, as the
+  module's `ship.page.v1` section: see An app's page.
 
 ## Describing an agent's interface
 
@@ -1154,13 +1187,13 @@ state. A typed agent always has a `checkpoint` export: for a history, and for a
 name that is not one of its logs, it answers that there is no state, so that
 log is kept whole. The generated code builds without warnings.
 
-The JSON code costs size: the guestbook's module is 431,939 bytes (421,876
-before it could render its logs, 418,467 as the commit before refusals builds
-here, which this file once gave as 418,339), where it was 218,746 before it had
-any (serde, serde_json, pbjson and the generated impls; the guestbook also
-gained a method and fields between the two, and a field, the refusal path and
-the rendering of its two logs since, so the difference is not the JSON code's
-alone).
+The JSON code costs size: before it carried a page, the guestbook module
+measured 431,939 bytes with JSON support (421,876 before it could render its
+logs, 418,467 as the commit before refusals builds here, which this file once
+gave as 418,339), where it was 218,746 before it had any (serde, serde_json,
+pbjson and the generated impls; the guestbook also gained a method and fields
+between the two, and a field, the refusal path and the rendering of its two
+logs since, so the difference is not the JSON code's alone).
 
 ### JSON, as the generated code reads and writes it
 
@@ -1616,7 +1649,9 @@ else. `client-gen/` (the package `ship-client-gen`, built for the machine doing
 the build) reads a description and writes one TypeScript file for the agent,
 and `clients/ts/ship.ts` is the hand-written runtime half that file is used
 with. TypeScript, because a React Native phone app, a web page and a Node or Bun
-script are all written in it. Nothing is published to npm.
+script are all written in it. Nothing is published to npm. A page the ship
+itself serves uses the same runtime half through `Ship.here()`, with no token
+(see An app's page).
 
 ```sh
 cargo run -p ship-client-gen -- target/wasm/wasm32-unknown-unknown/release/guestbook.wasm --out app/src/ship
@@ -1964,10 +1999,17 @@ commands that run them against the walk-through's ships.
 ## Storage
 
 Each ship is one SQLite file, and the file is the ship's source of truth. The
-schema version is `13`, stored in the `meta` table; a file with any other
-version is refused. There is no migration: ship files and exports made before
-version 13 (before questions between ships and replies on receipts) do not
-open.
+schema version is `13`, stored in the `meta` table, or `14` for a file that
+holds the three tables for apps' pages. A ship is made at 13 and stays there,
+holding exactly what it held before pages, until a module carrying a page is
+first installed on it: that install adds the tables and the number 14 in its
+own transaction, about 24 KiB (six pages) of the ship's room, within
+`max_ship_bytes`. A ship with no room for them refuses that install as it
+refuses any growth (the storage is full), and nothing changes. Waking a ship
+creates no page tables and writes no page state, and a file at 13 answers
+every question about pages with none. A file with any other version is
+refused: ship files and exports made before version 13 (before questions
+between ships and replies on receipts) do not open.
 
 | Table | Purpose |
 | --- | --- |
@@ -1990,6 +2032,9 @@ open.
 | `audit` | Recent events and runtime notes, with time, agent, payload, and success. Trimmed to the newest `audit_rows` |
 | `devices` | Signed-in devices: a hash of each token, a label, and when it signed in |
 | `signin_codes` | Hashes of one-time codes and of the reusable access code, with expiry |
+| `page_agents` | (version 14) The agents installed with a page, by name, so that the ship's own page can list them |
+| `page_codes` | (version 14) Hashes of the one-time codes that open an app's page, each with its agent, its device and its expiry |
+| `page_sessions` | (version 14) Apps' pages' sessions: a hash of each token, its agent, the device whose code made it, and when |
 | `uploads` | Open uploads: directory, agent, length, media type, and when last sent to |
 | `files` | Files held: id, directory, length, media type, when added. `meta.file_bytes` is the sum of their lengths |
 | `file_claims` | Which agents claim which files, and whether each claim is marked open to every ship (`open`, 0 or 1) |
@@ -2646,8 +2691,10 @@ treats what is inside as untrusted:
   about twice `max_import_bytes`. A copy that has been changed in any way, is
   for another ship, or was sealed to another code is refused before any of it
   is read as a database.
-- The source's schema must match this runtime's exactly, so it cannot carry
-  triggers or views. The schema entries are first counted straight from the
+- The source's schema must match this runtime's exactly, at 13 or at 14 with
+  the tables for apps' pages, the version it says agreeing with its tables, so
+  it cannot carry triggers or views. The copy comes in at the version it was
+  made at. The schema entries are first counted straight from the
   file's pages, before SQLite parses them, and SQLite length limits are set
   before the first query. `PRAGMA quick_check` must pass.
 - Rows are copied into a freshly created file, each re-validated: names,
@@ -2659,7 +2706,17 @@ treats what is inside as untrusted:
   with each other. AUTOINCREMENT counters are carried across so numbers are
   never reused.
 - Devices and sign-in codes travel with the ship; the count of wrong sign-in
-  codes does not.
+  codes does not. The apps listed as having a page and their pages' sessions
+  travel too, so that a ship that moves keeps its owner's open pages: each
+  agent's name checked, at most 1,024 apps; each session's token only as a hash
+  of the right size, once, for a valid agent's name, made from a device that
+  came across with it, and at most 1,024 of them; a session only of an agent
+  the copy lists as having a page. A listing for an agent that is not
+  installed is taken, and is harmless: the listing is checked against the
+  agent's module now at every use, so such an agent is listed nowhere, gets no
+  code and opens nothing. The sealed export includes pending page-code hashes
+  and their metadata. Import discards those rows, so outstanding codes cannot
+  open pages on the restored ship.
 - The fresh file is built with room to spare (up to twice `max_ship_bytes`):
   rows put in one at a time, in key order, can pack SQLite's pages less
   tightly than the file they came from (a ship's small kv rows, put in in key
@@ -5296,13 +5353,16 @@ headers).
 
 A ship is named in the path, `/ships/<ship>/...`, or by hostname when
 `ship_host_suffix` is set (so `zod.example.net` is ship `zod` with paths
-starting at `/`).
+starting at `/`). With a suffix of only letters, digits, dots and dashes, each
+app with a page also has an address of its own, `book-0-zod.example.net`, with
+routes of its own and nothing of these (see An app's page).
 
 | Method and path | Auth | Answer |
 | --- | --- | --- |
 | `GET /signin` | none | Sign-in page; with `?code=`, a sign-in link that accepts only a one-time code |
 | `POST /signin` | none | Protobuf `SignInRequest` gets a `SignInReply` with a token; a form post sets a cookie |
-| `GET /` | device | The ship's page (HTML), listing devices |
+| `GET /` | device | The ship's page lists devices. At the ship's hostname it also lists up to 64 apps, with an Open button for each app for which it issued a code (see An app's page) |
+| `POST /pages/<agent>/end` | device | Ends every session of that app's page, from every device. Only where there are apps' pages |
 | `GET /devices` | device | `DeviceList` |
 | `POST /signout` | device | Signs this device out |
 | `POST /devices/<id>/revoke`, `DELETE /devices/<id>` | device | Signs another device out |
@@ -5331,6 +5391,19 @@ starting at `/`).
   `secure_cookies` is on. A cookie-authenticated request other than `GET` must
   show, through `Sec-Fetch-Site` or `Origin`, that it came from the ship's own
   page.
+- Behind TLS (`secure_cookies` on), for a ship named by its host, the cookie is
+  `__Host-ship_token` (with `Secure`, `Path=/` and no `Domain`, which a
+  browser lets no other address set), so that no app's page beside the ship
+  can plant one. A `__Host-ship_token` offered is then the only one looked at;
+  only when none is offered is a plain `ship_token` read, so a browser signed
+  in before stays signed in. There, and only there, every `Cookie` field of a
+  request is read before that is decided, and at most four tokens are tried;
+  everywhere else the ship's cookie is read from the first `Cookie` field
+  alone, as before. Signing in there also
+  expires a plain `ship_token` for that host (a second `Set-Cookie`), and
+  signing a browser out clears both names, so a browser whose cookies span the
+  change is signed out. For a ship named by its path, and without TLS, the name
+  is `ship_token` as before.
 - HTML answers carry a strict `Content-Security-Policy`, and every answer
   carries `Cache-Control: no-store`. A ship that does not exist answers like
   one the caller is not signed in to.
@@ -5398,6 +5471,423 @@ says which step, what was expected and what happened, and shows what they said
 last), Ctrl-C, or a panic. It exits 0 when every step worked, 1 when one did
 not, and 130 when stopped part way.
 
+## An app's page
+
+A phone app or a script uses a ship through the HTTP server with a token. A
+web page in a browser cannot do that safely: external browser pages have no
+CORS access to the ship's owner API, a cookie request other than `GET` must
+come from the ship's own page, and every page on a ship's origin is trusted by
+everything else there, so nothing that is not the server's own is served on
+it. So an app's web page lives on the ship instead: its files travel inside
+the app's module, the ship serves them at the app's own address, and the page
+can use its own agent and nothing else on the ship.
+
+Each app with a page has an address of its own, made from the agent and the
+ship: `<agent>-0-<ship><suffix>`, so `book-0-zod.example.net` for the agent
+`book` on `zod` with the suffix `.example.net`. A browser treats that as an
+origin apart from the ship's own (`zod.example.net`) and from every other
+app's, so the browser itself keeps the pages apart: one page cannot read
+another's data or use another's session. The owner opens a page from the
+ship's own page by pressing a button there, and the app's address is given a
+session of its own, good for that one agent. The page policy restricts
+scripts, styles, images, fonts, frames, fetches and forms by CSP source
+matching, disables workers, and asks the browser to block WebRTC. A browser
+that does not enforce that directive leaves WebRTC unrestricted, and the
+Chromium this was tried in did not enforce it: there a page could begin WebRTC
+connectivity checks, which can reach an address the page names. On a page
+served over plain HTTP, source matching also permits requests to the same host
+name over HTTPS. It cannot stop a page from sending the browser itself to
+another address, as any link does, and such a move can carry information in
+the address. Sealing that needs pages to run in a locked frame with no network
+of their own, which is not built. A page is the owner's hands inside one app:
+the calls it makes run as the owner's (the agent sees `Source.owner`), toward
+that agent only, and it reaches other ships and other agents only through its
+own agent, under the kernel's rules.
+
+There are pages only when `ServerConfig::ship_host_suffix` is set
+(`serve --host-suffix`) to a suffix made only of letters, digits, dots and
+dashes. Without one there are none, and the server is as it was before pages.
+A suffix unsuitable for pages disables app routes. Secure cookies on a ship
+named by host still use the host-prefixed name.
+
+### The page in the module
+
+A page's files travel in a custom section of the module, `ship.page.v1`: a
+protobuf `Page { repeated PageFile files = 1; }`, with `PageFile { string path
+= 1; string media_type = 2; bytes body = 3; }`. The rules, shared by the build
+helper and the runtime, are in `ship_proto::page` (the crate's `page`
+feature):
+
+- A path is relative and `/`-separated: 1 to 8 parts, each 1 to 64 bytes of
+  `[A-Za-z0-9._-]` not starting with `.`. No two paths are the same, compared
+  without regard to case. There is an `index.html`. No path is under `_ship/`
+  (its first part compared without regard to case): those addresses are the
+  ship's.
+- At most 2,000 files, counted from the section's top-level fields before
+  anything of it is decoded or kept. A field other than the files is refused.
+- A media type is exactly one of `text/html`, `text/css`, `text/javascript`,
+  `application/json`, `application/wasm`, `image/svg+xml`, `image/png`,
+  `image/jpeg`, `image/webp`, `image/avif`, `image/gif`, `image/x-icon`,
+  `font/woff2`, `text/plain` and `application/manifest+json`. It is sent from
+  that fixed list (the four text types with `; charset=utf-8`), never as the
+  section's own text.
+- The section is at most `Config::max_page_bytes`: 4 MiB by default, and never
+  more than `max_module_bytes`. It is a setting, and a host may raise it (up to
+  its module limit); the build helper holds a page to the default 4 MiB.
+
+At install the section is checked with the same care as a description: at
+most one, and within the limit (both found with `wasmparser` before anything
+of it is read), then counted, decoded (prost's own decoder) and held to every
+rule above. A breach refuses the install with `Error::BadModule`, its words
+starting `ship.page.v1:` and naming the rule (and the file, by its place and
+its path cut to 100 characters), before the kernel is asked, so nothing
+changes. What a module holds of a page (one that keeps the rules, none, or why
+not) is learnt when its verified bytes are compiled, and only that is kept
+with the compiled module, not the page. An agent with no such section has no
+page, as every agent before pages.
+
+On the build side, `ship_sdk_build::Page::new("page").compile()` in the
+agent's build script packs a directory into `OUT_DIR`, as the custom section of
+a WebAssembly object file in a static library there, and
+`ship_sdk::include_page!()` in the agent links that library in whole. The
+linker copies an object file's custom section into the module as it is, so the
+page is in the module once, in its section; a `#[link_section]` static, as the
+description is embedded, would also land in the module's data and be copied
+into the agent's memory at every start. It
+is the shape the description already has (the build script writes the bytes,
+and a macro puts them in the module); it is a macro of its own, and not an argument
+to `typed_agent!`, so that an untyped agent made with `agent!` can carry a page
+too. Paths are sorted, and nothing goes in but each file's path, its media type
+(from the end of its name) and its bytes, so the same files make the same
+bytes. A link (the page's directory itself included, however it is spelled: a
+trailing `/` or `/.` does not make it followed), a name whose end is not in the
+list, a path the rules refuse, or a page with no `index.html` stops the build,
+naming it. The bounds are held as the files are read: directories are read as
+a stream, not listed whole first, and the build stops at file 2,001, or at the
+first file that would take the encoded section past the default 4 MiB, before
+reading it, each read bounded by what is left; the section is then checked as
+the runtime checks it, under that same limit.
+
+When the kernel accepts an install, the ship notes in the same transaction
+whether the agent now has a page (in the table `page_agents`, made then for
+the ship's first page; see Storage), so that the ship's own page can list it;
+an agent given a module without one loses its page's sessions and codes there
+and then. A module that replaces another brings its own page. What the ship
+cannot confirm, it does not act on. A module with a page keeps the agent's
+sessions and codes only when the agent is listed and it is known that the
+module being replaced carries a page (from what the runtime already holds of
+that verified module, or by reading it); when that cannot be established (a
+first install, one replacing a module without a page, or one whose page cannot
+be told) they are cleared in the same transaction, so that nothing opened
+before (an imported session, say) opens the new page. When an install needs a
+place among the apps with pages and the ship already lists as many as it may
+(1,024), a listing is dropped, in that transaction, only when it is confirmed
+that its agent has no module, or that its module was read and carries no page.
+"Confirmed" that it has no module means the kernel's own answer that no agent
+of that name is installed (the bundled kernel's words, "no agent named" and
+the name); a ship whose own kernel words that differently never has such
+listings dropped. Any other denial, and any answer that cannot be had (the
+kernel's question fails, or the module's bytes cannot be read), leaves the
+listing in place. If there is then still no place, the install is refused as
+too many. There is no way to remove an agent.
+
+### The app's address
+
+The label of an app's address is `<agent>-0-<ship>`, and the server reads a
+host this way:
+
+1. Where the server has pages, the `Host` header is split once, strictly,
+   into a name and a port before anything is matched: a port, if there is
+   one, is 1 to 5 digits making a number from 1 to 65535, and an IPv6 address
+   is in brackets. A single `Host` whose port is anything else is refused
+   (400), whatever its name, as soon as the head is read: before any other
+   refusal that depends on later fields, before any `100 Continue`, and before
+   any body is waited for; it never reaches path routing. With pages enabled,
+   the parser also rejects an empty host name and certain malformed bracket
+   spellings. It does not validate the address inside a bracketed host before
+   path fallback. Without pages hosts are read as before, in the base's order.
+2. Without the port and the suffix, and in lower case, the label is split at
+   its last `-0-`: the ship's name after it, the agent's before it. The rule
+   keeps an app's address and a ship's apart by construction, since a ship's
+   name holds no digit:
+   - (a) the part after the last `-0-` is the ship, and a ship's name cannot
+     itself hold `-0-`;
+   - (b) the agent may be any valid agent name, `--` and `-0-` included (not
+     `kernel`);
+   - (c) a label that holds a digit is never read as a ship's name, and a
+     label that holds none is never read as an app's.
+3. A label with a digit is an app's when it reads back as exactly a valid
+   agent and the name of a ship the server holds, is at most 63 bytes, and
+   makes with the suffix a whole host name of at most 253 bytes; an app whose
+   completed label would begin `xn--` (an agent named `xn--book`, or `xn-`,
+   whose label is `xn--0-<ship>`) has no address (in a host name that prefix
+   marks an internationalised label, and some clients refuse such a label that
+   is not one; no other spelling is made for it). Otherwise it is refused (404),
+   never read as a ship's and never falling through to a ship's paths. A label
+   with no digit is read as before, so a ship whose own name holds `--`, as a
+   comet's does, is reached at its own host as before. No ship made or brought
+   in later can take an app's address, and no app's label is ever a ship's
+   name.
+
+Every use of `Host` in the server, where there are pages: the head read
+refuses a request with two, and an HTTP/1.1 request with none, as before;
+telling an app's address from a ship's and from a path (`place`, which makes
+the split above first); whether a request refused before routing is at an
+app's address, for the app's headers on that refusal, and whether a single
+`Host` is malformed and refused at once (the same `place`, called once); the
+port written into the apps' origins on the ship's own page (`port_of`, the
+same split); finding a ship named by host (`locate`, as before, reached only
+by a host that passed the split); and, on the ship's own routes, the `Origin`
+fallback of a cookie request compared with the `Host`, as before. Hosts are
+compared exactly, without regard to case, with names built from those checked
+parts. Nothing from the request goes into a redirect or a header as it came:
+the port is read as a number and written again, and the scheme is `https` when
+`secure_cookies` is on, and `http` otherwise.
+
+At an app's address, and only there:
+
+| Method and path | Auth | Answer |
+| --- | --- | --- |
+| `GET /`, `GET /<path>` | page session | The page's files, byte for byte, with the media type from the list. A path that is not a file is `index.html` when its last part holds no `.` (so a page can route by path), and 404 otherwise. A part holding an encoded `/` is never part of a file's path. Without a session, 303 to the ship's own page, to be opened from there |
+| `POST /_ship/api/<interface>/<method>` | page session | The JSON door (see The JSON door), for this agent alone and with JSON only (anything else is 415) |
+| `GET /_ship/api/<interface>/log/entries`, `GET .../log/checkpoint` | page session | The JSON log routes (see A log in JSON), for this agent alone |
+| `POST /_ship/enter` | a code | Opens a session from the ship's own page (see Opening a page) |
+| `POST /_ship/leave` | page session | Ends this session and clears its cookie: 204 |
+
+Nothing else of the server is there: no sign-in, no devices, no other agent,
+no raw command, no files, no `/ask`, no description. Any other address under
+`/_ship/` is 404, and a route there asked with another method is 405 with
+`Allow`. A request with an `Authorization` header is refused outright (401): a
+token is no credential at an app's address. After the Authorization check, a
+request carrying a `Service-Worker` header returns 403 on every app path ("an
+app's page may not have a service worker"). Requests there are signed in by
+the page's own cookie, `ship_page`, alone: never `ship_token`, never a bearer
+token. Without a session (or for an agent that no longer has a page) a `GET`
+of a page's address is sent to the ship's own page, and anything else is 401.
+After route and method validation, an unauthenticated file GET redirects home.
+Unauthenticated door, log, and leave requests return 401. Every request there
+other than `GET` must show it came from the app's own page, or it is 403:
+`Sec-Fetch-Site: same-origin`, or, where a browser sends no `Sec-Fetch-Site`,
+an `Origin` that is the app's own origin: the server's scheme, the host built
+from the checked parts, and the same effective port, an absent port being the
+scheme's default (80 for `http`, 443 for `https`); a different scheme or a
+different effective port is refused, and so is `Origin: null`. `enter` is the
+one exception. The door and the log routes there are the functions the ship's
+own routes call; after a log route's wait, the session is looked up again
+before entries are read, and if it has ended the answer is 401. Making every
+call's authority check one transaction with its dispatch is not built: a
+request already being served when its session ends may complete, as a device's
+may.
+
+Every answer there carries `X-Content-Type-Options: nosniff`, `Cache-Control:
+no-store`, `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy:
+no-referrer` and a policy with `frame-ancestors 'none'`: the page policy,
+unless it is one of the door's or the log routes' answers (`sandbox;
+default-src 'none'; frame-ancestors 'none'`) or the server's own page refusing
+a code. A request refused before routing for a reason found after its `Host`
+is known to be an app's (a body sent in a way the server does not read, two
+lengths, and the like) is given those headers too. Refusals the server makes
+because a request's head itself breaks its limits (too many fields, too long)
+are made before the host is examined and carry the server's own fixed words
+and no page headers. The ship's own routes keep their headers exactly. The page
+policy:
+
+```text
+default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'
+```
+
+The page policy restricts scripts, styles, images, fonts, frames, fetches and
+forms by CSP source matching, disables workers, and asks the browser to block
+WebRTC. A browser that does not enforce that directive leaves WebRTC
+unrestricted, and the Chromium this was tried in did not enforce it: there a
+page could begin WebRTC connectivity checks, which can reach an address the
+page names. On a page served over plain HTTP, source matching also permits
+requests to the same host name over HTTPS. It cannot stop a page from sending
+the browser itself to another address, as any link does, and such a move can
+carry information in the address. Sealing that needs pages to run in a locked
+frame with no network of their own, which is not built. No app's file is ever
+served at the ship's own origin, by host or by path.
+
+A page gets no worker of any kind in this step: `worker-src 'none'` is the
+browser's check, and the 403 for a `Service-Worker` header is the server's.
+Workers are later work. What else could put a document or a script on an app's
+origin without the server's headers was looked at once more: a top-level
+`data:` address is opaque and not the app's origin. HTTP documents served at
+the app address reject framing. Browser-created local documents follow HTML's
+policy-inheritance rules. A blob URL retains its creator's origin, and the
+policy of a document reached through it can depend on the navigation
+initiator. Then `javascript:` addresses (no `'unsafe-inline'` for scripts, so
+they do not run); frames (Frame requests use the CSP source matching described
+above. HTTP documents served by the app reject framing through
+`frame-ancestors 'none'`.); plug-ins (`object-src 'none'`); and `<base>`
+(`base-uri 'none'`).
+
+### Opening a page
+
+The ship's own page (`GET /`), at the ship's own address by host name, lists
+the installed agents that have a page now and whose address's label, built
+from the checked names, reads back as exactly that agent on this ship, is at
+most 63 bytes, and makes with the suffix a host name of at most 253 bytes; an
+agent whose label would begin `xn--` is listed with no form of any kind (no
+Open, no End its sessions), only its name and a sentence saying its address
+would begin with `xn--`, which a host name keeps for other uses, so its page has
+no address of its own. The limit of 64 listed, by name, applies after that.
+Each other has a form whose button posts from that page to
+`<scheme>://<agent>-0-<ship><suffix>/_ship/enter` with a one-time code in its
+body, and a second button that ends every session of that app's page, from
+every device (`POST /pages/<agent>/end`, a route of the ship's own address that
+is there only where there are pages: the ship's page again, 200, with one plain
+sentence under its heading saying the app's sessions were ended, or 204 with a
+token). The page's policy lets its forms go to exactly the apps' origins it
+lists, after `'self'`; with none listed, the page and its policy are exactly as
+they were. No script runs on it, as before. Only the home page reached by the
+ship's hostname lists apps.
+
+The ship's own page always renders. When a code cannot be made for an app (no
+room left in the ship's file, or a module that cannot be read just now), that
+app's form is left out and a plain sentence stands in its place ("Its page
+cannot be opened just now."); when the apps cannot be listed at all, a
+sentence says so. The devices and signing out stay.
+
+When the ship makes its page, it makes a 128-bit random code for each app it
+can offer to open, using the same random source as a device token. The code is
+single-use, lasts two minutes, and is bound to that agent and device. The
+transaction that makes the codes checks that the device is signed in and that
+each agent is listed as having a page; a form is shown only for a code that
+was made. Only a hash of it is kept, labelled apart from every other secret the
+ship hashes. At most 512 wait on a ship: making more drops the oldest first.
+There is no public way to make a code that lives longer than the two minutes
+(`page_codes_for`, for the tests, takes a life and holds it to
+`page::CODE_MILLIS`).
+
+`POST /_ship/enter` at the app's address needs exactly one thing: a code that
+is good for this agent, unused, in time, and made for a device still signed
+in. Holding it is the proof: the ship put it only into its own page, for a
+signed-in device, and it is 128 random bits, good once and for two minutes. So
+`enter` does not look at `Sec-Fetch-Site`, `Origin` or `Referer`, and ignores
+every cookie. (To a browser the ship's address and an app's are two sites
+under `.localhost` or under a suffix on the public suffix list, and the form
+then arrives as from another site, with `Origin: null`; elsewhere it arrives
+as from the same site.) `enter` takes exactly the body the ship's own page
+makes: `code=` and 32 hex digits. Any other spelling is refused,
+percent-encoded ones included. A code is used up when it is presented at any
+app's address of the ship that made it, whatever comes of it, and its use and
+the session's making are one transaction, which also checks that the agent is
+still listed as having a page. Presented to another ship it is refused and
+stays good where it was made. A good code is answered 200 with a short page at
+the app's own address, with the page's policy and headers and no script: a
+refresh to `/` at once (`<meta http-equiv="refresh" content="0; url=/">`) and
+a link, "Open the page", if the refresh does not happen. That answer sets the
+session's cookie, `ship_page` (`__Host-ship_page` behind TLS), a fresh 256-bit
+token, `HttpOnly; SameSite=Strict; Path=/`, `Secure` when `secure_cookies` is
+on, no `Domain`, and kept a year (`Max-Age`) as the ship's own cookie is,
+since it ends with its device anyway. The request the short page makes starts
+from the app's own address, so the browser sends that `Strict` cookie with it,
+where it would not on a redirect at the end of a request from another site.
+Anything else is 403, with plain words and a link back to the ship's page.
+Behind TLS a page's cookie is read under `__Host-ship_page` alone (page
+sessions are new, so there is no plain name to fall back to).
+
+A session is a row of `page_sessions` (a hash of its token, the agent, the
+device whose code made it, and when). It ends when its device is signed out (in
+the same transaction), when the owner ends it from the ship's page, when its
+agent is given a module without a page, or at `POST /_ship/leave`. Replacing
+a listed agent's module with another that has a page keeps the session only
+when the runtime can establish that the previous module carried a page. At
+most 1,024 are
+held on a ship: opening one more ends the oldest first. Sessions, and the apps
+listed, travel with a ship's export as its devices do; codes are in the sealed
+export and discarded by import (see Export and import).
+
+### What each request holds
+
+- A page's file: a worker thread; the ship's slot once for each `ship_page`
+  cookie it offers (at most four) to look the session up by its hash, and once
+  to ask the kernel which module the agent runs. Resolving an installed agent
+  holds the ship slot while a cold module is read, verified and compiled, or
+  while another caller finishes compiling it. The compiled module stays in the
+  runtime's module cache. Home can incur this cost for each distinct cold
+  module it examines. At the listing limit, an install holds the same ship
+  slot across the full scan. Then the page as read, from the cache below, or
+  on a miss the module's bytes (at most `max_module_bytes`) and the page
+  decoded and checked (at most `max_page_bytes`) while it is read; and the
+  file's bytes copied into the answer, and copied again as the server writes
+  every answer. All of it is given back when the answer is written, or at any
+  refusal before.
+- The door and the log routes there: as at the ship's address (see The JSON
+  door and A log in JSON), after the same looks as a page's file, with the
+  page as read let go before the call is made, so a log's wait holds no page;
+  the log route holds a place among the requests waiting, given back however
+  the wait ends, and looks the session up once more after it.
+- `enter`: a worker thread, and the ship's slot for one transaction; its body,
+  at most `max_body_bytes`; and the short page it answers with.
+- Leave and bearer-token session ending each perform one write transaction.
+  Browser session ending also renders the owner home page.
+- Home examines up to 1,024 stored candidates to find 64 display rows, rechecks
+  each readable app, and performs one further write transaction when issuing
+  codes.
+
+Pages read are kept by the content hash of their module: at most 8
+(`page::CACHE_ENTRIES`), and at most 32 MiB of them (`page::CACHE_BYTES`), the
+least recently used let go first. Each path and body is trimmed to its length
+before it is charged (a decoder can leave a field's buffer larger than what it
+holds, as when a field is given twice), and each page is charged its files'
+paths and bytes and `page::FILE_RECORD_BYTES` (96) for each file's record and
+its share of the table that finds it. A page charged more than the whole
+budget is served and never kept. A module found to have none is kept too; a
+failure to read one is not. A path shown in a section's error is cut to its
+first 100 characters before it is kept. `Runtime::pages_held()` says how many
+are kept and how large they are.
+
+### The client in a page
+
+`clients/ts/ship.ts` has `Ship.here()` for a page served by the ship. It takes
+no token: every request goes to the page's own origin under `/_ship/`, with
+`credentials: "same-origin"`, so that the browser sends the page's session
+cookie, which no script can read, `mode: "same-origin"`, so that the browser
+itself refuses to send it anywhere else, and `referrerPolicy: "same-origin"`, so
+that a request other than `GET` says the page's own origin in `Origin` where a
+browser sends no `Sec-Fetch-Site` (under the page's own `no-referrer` it would
+say `null`, which the ship refuses). `call`, `logEntries`,
+`logCheckpoint` and `logFollow` are as for a `Ship`, the errors and the rule
+of never sending again included. The agent named in a call is checked as a
+name and not sent, since the page's own agent is the one its address names.
+What it gives is a `PageShip`: a frozen object of those four and `leave()`,
+with no `at` and no `signOut`. In a page (where `location.origin` exists) it
+may be given no `origin` or exactly the page's own; any other throws a
+`TypeError`. Outside a page (under Node, in a test) it takes the origin as
+`origin`. The generated files take it as they take a `Ship`, and are
+unchanged.
+
+No bundler is needed. `ship.ts` and the generated files are erasable
+TypeScript, so taking their types out is all it takes to make JavaScript a page
+can load, and Node does that by itself (`stripTypeScriptTypes`, in Node 22.13
+or later in the 22.x line, or 23.2 or later):
+
+```sh
+node clients/ts/tools/strip.mjs clients/ts/ship.ts agents/guestbook/page/lib/ship.js
+node clients/ts/tools/strip.mjs clients/ts/generated/guestbook.ts agents/guestbook/page/lib/guestbook.js
+```
+
+It leaves blanks where the types were and changes nothing else, so every line
+keeps its place, and it adds two lines at the top saying how the file was made.
+A test holds the guestbook's two files to a fresh run. Any bundler that takes
+TypeScript would do as well.
+
+### The guestbook's page
+
+`agents/guestbook/page/` is the guestbook's page: `index.html`, its script
+`app.js` and `style.css`, plain and with no framework, and the two files above
+in `lib/`. It reads the book once (an empty book shows as empty; a read that
+fails for a reason that may pass is said, and the book is read again a second
+later, so that the next read that works, empty or not, brings the page up to
+date), then follows the log from there, putting each signature in as it comes,
+numbered once from its decimal string (a 64-bit number, which the list's own
+marker, turned off, could not show), and taking one out when it is erased; it
+has a form to sign the book and a button to leave, which stops following only
+once leaving has worked, and shows a refusal as the guestbook's own sentence.
+The walk-through opens it (see Two ships on one machine).
+
 ## Configuration
 
 ### `Config` (runtime)
@@ -5450,6 +5940,7 @@ not, and 130 when stopped part way.
 | `max_answer_bytes` | 256 KiB | Largest answer (reply) a ship gives or takes; held the same way, and to 4 MiB (`store::MOST_ANSWER_BYTES`) when the runtime opens |
 | `max_ask_millis` | 60,000 | Longest time a question may be given, by `Runtime::ask`, the HTTP route or `ask_to` |
 | `max_asks_waiting` | 256 | Questions a ship's agents may have waiting, counting answers queued and not yet handed over |
+| `max_page_bytes` | 4 MiB | Largest page an agent's module may carry (its `ship.page.v1` section); an install of a module with a larger one is refused. A host may raise it; it is held to `max_module_bytes` when the runtime opens (see An app's page) |
 | `max_api_bytes` | 256 KiB | Largest description of its interfaces an agent's module may carry (its `ship.api.v1` section); an install of a module with a larger one is refused. Held to 1 MiB (`api::MOST_API_BYTES`) when the runtime opens |
 | `max_receipt_reply_bytes` | 16 KiB | Largest reply a receipt carries; also held to `max_event_bytes` and to what a ship takes as one message (see Commands between ships, exactly once), and to 1 MiB (`store::MOST_RECEIPT_REPLY_BYTES`) when the runtime opens. At 0 (or with a queue too small for any receipt with a reply) a command that wants its reply is refused |
 | `durability` | `Full` | `Full` or `Normal` (see Storage) |
@@ -5536,7 +6027,7 @@ ever. A `max_message_bytes` below
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `addr` | `127.0.0.1:0` | TCP address to listen on |
-| `ship_host_suffix` | none | Such as `.example.net`; must start with a dot |
+| `ship_host_suffix` | none | Such as `.example.net`; must start with a dot. Made only of letters, digits, dots and dashes, it also gives apps' pages their own addresses (see An app's page) |
 | `workers` | 16 | Request threads (at least 2). Connections queue, four per worker, and past that are dropped |
 | `secure_cookies` | false | Mark the cookie `Secure` |
 | `max_wait` | 30 s | Longest long poll |
@@ -7055,6 +7546,118 @@ The TypeScript client (see A client for phones and scripts) is tested in
   in) with `npm ci` when it is missing, and say so the same way when that
   cannot be done.
 
+Apps' pages are tested in `runtime/tests/pages.rs`, `runtime/src/page_tests.rs`,
+`proto/src/page.rs`, `sdk-build/src/page.rs` and `runtime/tests/client_ts.rs`,
+over HTTP with the headers a browser sends written out by hand, and without
+them:
+
+- The guestbook's release module carrying its page whole, the files as on
+  disk; an install refused for each rule a page breaks, with its words and
+  before the kernel is asked; the rules themselves (paths, the reserved
+  `_ship/`, media types, the same path in two cases, `index.html`, the count of
+  files before anything is decoded, and winning over a damaged file; a long
+  path shown cut short, and what is kept of one from a real section), and the
+  build helper packing the same bytes from the same files, refusing a page
+  directory that is a link however it is spelled, stopping at the 2,001st
+  entry of a directory of 100,000 with 2,000 files read, and holding the
+  encoded section to 4 MiB (exactly 4 MiB taken, one byte more refused) without
+  reading a body that would pass it.
+- Hosts: each of the label rules (a), (b) and (c), and a label read back as
+  exactly its agent and ship for every pair of 1,562 agent names and six
+  ships' names; the last `-0-`, a ship whose own name holds `--`, the label's
+  length (63 bytes, and 64), the whole host name's (253 bytes, and a suffix
+  under which `zod` fits and `book-0-zod` does not), a label that would begin
+  `xn--` (`xn--book`, and `xn-` on `z`, whose label is `xn--0-z`), listed with
+  no form of any kind and no form offered for any label beginning so,
+  capitals, a port with leading zeros, ports that are not ports (400, never a
+  ship's paths, before a later field's refusal and before any `100 Continue`),
+  a ship not held, the agent `kernel`, a suffix that ends another name, and an
+  app's host never falling through to a ship's paths; and no ship made or
+  brought in later, of any of the names that come near an open page's
+  (`book-zod`, `book--zod`, `bookzod`, `zod-book`, `book-o-zod`,
+  `zod-book--zod`), changing what that page's address serves.
+- Each rule of the walls: a page session reaching its own agent's door and
+  logs, as the owner, and none of the ship's routes, no other agent, and not
+  the same app on another ship of the server; the ship's cookie and a bearer
+  token refused at an app's address, and the page's cookie at the ship's and at
+  another app's; a request other than `GET` without the app's own page's
+  headers refused, for each header a browser might send, and an `Origin` that
+  differs from the app's in scheme, host or effective port (an `http` one
+  behind TLS among them), the same origin with and without its default port
+  taken; the page's policy and headers on every answer there, the API's and a
+  later refusal before routing included, with none of them at the ship's, and
+  none on a head with too many fields; `Service-Worker` refused whatever the
+  path, after the Authorization check; no file of an app at the ship's origin,
+  by host or by path; redirects, links and the ship's forms built from checked
+  names whatever the request's host looked like; and with no suffix, or one
+  that is not a plain host name, no pages and no route of them, and the ship's
+  cookie read from the first `Cookie` field alone (also with pages and without
+  TLS).
+- Opening a page: the ship's page listing exactly the apps with pages and its
+  policy naming exactly their origins, leaving out an agent whose label would
+  be 64 bytes before counting 64; the ship's page shown, devices and all, with
+  the sentence in place of each app's form on a full ship at 14 and with a
+  module that cannot be read; the sentence after ending an app's sessions; the
+  cookie's attributes (and `Secure` behind TLS); the short page a good code
+  arrives at; a code used twice, for another agent, for another ship (and then
+  still good, once, on its own), out of time, for a device signed out since,
+  and not a code at all, nor a good code with an encoded name or digit (the
+  same code then taken in its literal spelling); a redemption whose session
+  row the database itself refuses undone whole, the code still good after, and
+  one code offered by eight at once making one session; no code living past
+  two minutes whatever life is asked; `enter` taking a good code whatever a
+  browser says of where it came from, in either world or none, and with
+  cookies of either kind, and refusing each body that is not the code alone,
+  sent as a form.
+- Behind TLS: the ship's cookie set as `__Host-ship_token` for a ship named by
+  host (and plain by path); five planted plain cookies ahead of the real one;
+  the plain name read only when no `__Host-` one is offered, in any `Cookie`
+  field; sign-in expiring the plain name; sign-out clearing both names, with a
+  cookie jar that spans the change signed out after; a page's
+  `__Host-ship_page` read alone, a planted plain cookie holding a good session
+  refused.
+- Sessions ended by leaving, by the owner from the ship's page, by signing the
+  device out, and by a module without a page; kept by a new module with one;
+  codes and sessions held to their bounds, the oldest going, against the
+  numbers written out (64, 512, 1,024, 8, 32 MiB, two minutes); pages read
+  kept within the cache's count and bytes, its eviction by bytes with a small
+  budget, and a page over the whole budget served and not kept; a ship moved
+  by export and import keeping its sessions and not its codes; an imported
+  listing for an agent not installed listing nothing and opening nothing, an
+  imported session for it cleared by its first install (and a page-to-page
+  replacement keeping sessions), exactly 1,024 imported listings making room
+  for a first real page (and 1,025 refused), while a listed app whose module
+  cannot be read when another is installed keeps its listing, sessions and
+  codes, and so does an installed app whose ship's own kernel denies its
+  lookup for another reason (a hand-written test kernel), a listed module with
+  no page is dropped, an install with no place left is undone whole, the
+  runtime's words for a missing agent are the bundled kernel's, a replacement
+  whose old module's page cannot be established clears them, and one whose old
+  module is known to carry a page keeps a live session and an unused code;
+  what the cache keeps trimmed to what a twice-given field holds; a ship with
+  no page staying at 13 and answering none, its first page making the tables,
+  and one whose page is taken away staying at 14 and listing nothing; a
+  brim-full ship at 13 opening and behaving as before; a page's install
+  refused, changing nothing, on a ship with no room for the tables, and taken
+  once there is; exports coming in at the version they were made at; an import
+  refusing page rows this runtime could not have written (a session of an
+  agent not listed among them); and the guestbook's module holding its page's
+  bytes once, and none of its files in a data segment.
+- Under Node: `Ship.here()` against a real app's address (no token, its own
+  address, `credentials: "same-origin"`, `mode: "same-origin"` and
+  `referrerPolicy: "same-origin"`, the generated client, the logs, no `at` and
+  no `signOut`, the origin's checks, an origin other than the page's own
+  refused in a page, a `POST` as a browser on plain HTTP sends it, with the
+  page's own `Origin`, taken and one with `Origin: null` refused, leaving); the
+  guestbook's page script run with a small stand-in for the document (an empty
+  book shown as empty, the book as it is, a signature showing through the log
+  and numbered once, a refusal as its sentence, a failed leave that keeps
+  following, a failed first read that still follows and shows what is signed
+  after, a read that cannot pass shown and not tried again, an empty book shown
+  once a read works after one that failed, a number past 2^53 shown as written,
+  leaving); and the page's
+  two files of the client held to a fresh run of the command that makes them.
+
 The load test (`runtime/src/bin/loadtest.rs`) takes `--ships` (500),
 `--active` (50), `--events` (20,000), `--threads` (8), `--max-awake` (64),
 `--sync full|normal` (full), `--wasm`, `--kernel`, and `--dir` (a new
@@ -7069,6 +7672,70 @@ p99, p99.9, max), cold wake latency (p50, p99, max), and disk per ship.
 ## Known limits
 
 These are stated in the source.
+
+- Apps' pages need a host suffix, and names under it (`*.example.net`)
+  reaching the server; a ship named by its path has none. One machine can try
+  them with `.localhost`, whose names reach this machine in most browsers.
+- The page policy restricts scripts, styles, images, fonts, frames, fetches
+  and forms by CSP source matching, disables workers, and asks the browser to
+  block WebRTC. A browser that does not enforce that directive leaves WebRTC
+  unrestricted, and the Chromium this was tried in did not enforce it: there a
+  page could begin WebRTC connectivity checks, which can reach an address the
+  page names. On a page served over plain HTTP, source matching also permits
+  requests to the same host name over HTTPS. It cannot stop a page from
+  sending the browser itself to another address, as any link does, and such a
+  move can carry information in the address. Sealing that needs pages to run
+  in a locked frame with no network of their own, which is not built.
+- Treat WebRTC as not restricted. The policy asks the browser to block it, but
+  a browser that does not enforce that directive leaves WebRTC unrestricted,
+  and the Chromium this was tried in did not enforce it: there a page could
+  begin WebRTC connectivity checks, which can reach an address the page names.
+- On a shared registrable domain such as `example.net`, sibling apps can crowd
+  out plain cookies. This includes a pre-upgrade ship cookie until the browser
+  signs in again. Host-prefixed cookies prevent same-name shadowing of new
+  sessions. The server's overall request-header size limit still applies. No
+  app's page can learn or plant a working token.
+- Opening an app's address with no session sends the browser to the ship's own
+  page. A typed or bookmarked address can return a signed-in browser to the
+  ship. For a link, the initiating site matters, and a cross-site redirect can
+  lead to sign-in.
+- A page is at most 4 MiB by default in this step (a host may raise
+  `max_page_bytes`; the build helper holds a page to 4 MiB) and travels in the
+  module, once, in its section (the build helper hands it to the linker in an
+  object file of its own, so it is not also in the module's data). Larger
+  pages, from the file store, are later work.
+- A page has no worker of any kind, service workers included, in this step;
+  workers are later work.
+- A request already being served when its page session ends may complete, as
+  a device's may: every call's authority check is not one transaction with its
+  dispatch. A log route's wait looks the session up again before it reads.
+- Images, as scripts and the rest, are held by CSP source matching to the
+  page's own address (on a page served over plain HTTP, the same host name over
+  HTTPS too), images from the web included; an allowance by manifest is later
+  work.
+- A page is the owner inside one app: an app's own page can do anything its
+  agent lets the owner do. Choosing which apps to install is still the owner's
+  protection.
+- An agent has no page when its name and its ship's come to more than 63
+  bytes with the `-0-` between (a comet's name, 56 bytes, leaves room for an
+  agent's name of at most 4), when that label and the server's suffix come to
+  more than 253 bytes, or when that label would begin `xn--` (as `xn-`'s does);
+  the ship's own page lists the last kind with a sentence saying why and no
+  form, and leaves the others out.
+- Pages cost a ship about 24 KiB of its room (`max_ship_bytes`) from the
+  first module with a page installed on it: the three tables for pages. A ship
+  that has never had a page pays nothing for these tables. Removing the last
+  page leaves them in place.
+- The ship's own page lists at most 64 apps. At most 512 page codes wait on a
+  ship and at most 1,024 page sessions are held; past those the oldest go
+  first. A page's cookie is kept a year, and its session lasts until it is
+  ended (its device signed out among the ways) or pushed out.
+- Pages were tried by hand in one browser, a built-in Chromium pane, under
+  `.localhost` (the build before this one): registering a service worker was
+  refused by that browser as a breach of the policy, and an ordinary worker did
+  not start. Not tried in Safari or Firefox, nor a phone's, nor on a plain-HTTP
+  name outside `.localhost`. The guestbook's page script is run under Node with
+  a small stand-in for the document.
 
 - Reading Azimuth with `azimuth.rs` trusts the Ethereum endpoint for
   everything and the roller for ships on layer 2, and uses the `latest` block,
@@ -7706,10 +8373,11 @@ These are stated in the source.
 - A description is read the first time it is asked for after a start (what a
   compiled module holds of one is learnt when it is compiled), and nothing of
   it is kept across a restart.
-- The JSON code makes a typed agent's module larger (the guestbook's is 431,939
-  bytes, where it was 218,746 before it had JSON, and a method and fields
-  fewer), and reading and writing JSON, rendering a log among it, costs the
-  agent's own fuel, time and memory, within the event's limits.
+- The JSON code makes a typed agent's module larger (before it carried a page,
+  the guestbook module measured 431,939 bytes with JSON support, where it was
+  218,746 before it had JSON, and a method and fields fewer), and reading and
+  writing JSON, rendering a log among it, costs the agent's own fuel, time and
+  memory, within the event's limits.
 - A command sent from a device through the TypeScript client is not
   exactly-once, and unknown when its answer is lost. The client never sends a
   call again by itself. The `fetch` underneath may, in the cases its standard
@@ -7722,10 +8390,10 @@ These are stated in the source.
   at the address it redirects to before the client can refuse the answer. A
   ship never redirects the requests this client sends: a protobuf `POST` to
   `/signin`, and a `POST` with a bearer token to `/signout` or the door.
-- A web page in a browser cannot use the TypeScript client unless it is the
-  ship's own page: the server answers no CORS preflight, a cookie-authenticated
-  `POST` must come from the ship's own page, and the ship has no way to serve an
-  app's page. Phone apps and scripts are not browsers and are not affected.
+- An app page served at its own ship-provided origin can use `Ship.here()` for
+  that agent. The server provides no cross-origin browser API for
+  independently hosted pages. Phone apps and scripts are not browsers and are
+  not affected.
 - The generator produces TypeScript clients for commands and questions, a
   log's entries, checkpoint and following, and questions to an agent on
   another ship. There is no Swift or Kotlin client, and nothing is on npm.

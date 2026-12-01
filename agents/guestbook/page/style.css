@@ -1,0 +1,9 @@
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 32rem; margin: 3rem auto; padding: 0 1rem; color: #222; }
+input, button { font: inherit; padding: 0.4rem 0.6rem; }
+label { display: block; margin: 0.8rem 0 0.2rem; }
+input { width: 100%; box-sizing: border-box; }
+button { margin-top: 1rem; }
+#signatures { list-style: none; padding-left: 0; }
+li { margin: 0.3rem 0; }
+.muted { color: #666; }
+.refused { color: #a00; }

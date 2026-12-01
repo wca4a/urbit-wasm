@@ -11,7 +11,7 @@ prost-build = "0.14"
 prost-types = "0.14"
 # The canonical proto3 JSON for the generated messages, read and written inside the agent.
 pbjson-build = "0.9"
-ship-proto = { path = "../proto" }
+ship-proto = { path = "../proto", features = ["page"] }
 
 [dev-dependencies]
 # The well-known types the SDK implements, to test the generator's table of their definitions

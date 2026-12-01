@@ -20,6 +20,10 @@
 //
 // Following a log is the one place the client asks again by itself, because reading is safe to
 // repeat. A question to another ship is never sent again by the client.
+//
+// In an app's page served by the ship (`Ship.here()`) there is no token: every request goes to
+// the page's own address under /_ship/, and the browser sends the page's session cookie with it
+// by itself (`credentials: "same-origin"`). The page's own agent is the one its address names.
 
 /** What went wrong, for a `ShipError`. */
 export type ShipErrorKind =
@@ -256,16 +260,102 @@ const FOLLOW_PAUSE_FIRST = 1;
 /** The largest entry number there is: a 64-bit unsigned integer. */
 const MOST_SEQ = (1n << 64n) - 1n;
 
+/** What `Ship.here()` takes: the page's own origin, where there is no `location` to take it from (under Node, in a test), and the `fetch` to use. */
+export interface HereOptions {
+  /** Such as "https://book-0-zod.example.net". Left out, the page's own `location.origin`; in a page, it may only be that. */
+  readonly origin?: string;
+  readonly fetch?: FetchLike;
+}
+
+/**
+ * The ship as an app's page served by it sees it: its own agent's methods and logs, as the
+ * owner, through the page's own address. There is no `at` (a page reaches other ships only
+ * through its own agent) and no `signOut` (a page signs nothing out but itself: `leave`).
+ */
+export interface PageShip {
+  /** As `Ship.call`. The call goes to the page's own agent, the one its address names, whatever `agent` says (it must still be a name: not empty, "." or ".."). */
+  call(agent: string, iface: string, method: string, body: unknown, options?: CallOptions): Promise<unknown>;
+  /** As `Ship.logEntries`, for the page's own agent. */
+  logEntries(agent: string, iface: string, options?: LogOptions): Promise<LogPage | Trimmed>;
+  /** As `Ship.logCheckpoint`, for the page's own agent. */
+  logCheckpoint(agent: string, iface: string, options?: CallOptions): Promise<LogCheckpoint | undefined>;
+  /** As `Ship.logFollow`, for the page's own agent. */
+  logFollow(agent: string, iface: string, options?: FollowOptions): AsyncGenerator<LogStep, void, undefined>;
+  /** End the page's session: it must be opened from the ship's own page again. Rejects as `signOut` does when the ship does not say it is done. */
+  leave(options?: CallOptions): Promise<void>;
+}
+
+/** Set by `Ship.here()` for the one `new Ship` it makes, which reads it and clears it. */
+let building: { readonly origin: string; readonly fetch: FetchLike } | undefined;
+
 /** A ship signed in to: calls to its agents' methods go out as its owner. */
 export class Ship {
   readonly url: string;
   readonly ship: string | undefined;
   #root: string;
-  #token: string;
+  #token: string | undefined;
   #fetch: FetchLike;
+  /** Made by `Ship.here()`: no token, the page's own address, the page's session cookie. */
+  #here: boolean;
+
+  /**
+   * The ship as seen from an app's page it serves: no token, each request to the page's own
+   * address under `/_ship/`, with `credentials: "same-origin"`, so that the browser sends the
+   * page's session cookie (which a script cannot read). Everything else is as for a `Ship`:
+   * `call`, `logEntries`, `logCheckpoint`, `logFollow`, the errors, nothing sent again. Throws a
+   * `TypeError` when there is no origin to be had (no `origin` given and no `location`), an
+   * origin that is not an http or https origin alone, an `origin` that is not the page's own when
+   * there is a page (`location.origin`), or no `fetch`. Its requests also say `mode:
+   * "same-origin"`, so that a browser refuses one that would go anywhere else, and
+   * `referrerPolicy: "same-origin"`, so that a `POST` carries the page's own origin.
+   */
+  static here(options?: HereOptions): PageShip {
+    const given = options?.origin;
+    const found: unknown = (globalThis as { location?: { origin?: unknown } }).location?.origin;
+    let origin: string;
+    if (typeof found === "string") {
+      if (given !== undefined && given !== found) {
+        throw new TypeError("in a page the origin is the page's own: leave `origin` out, or give exactly `location.origin`");
+      }
+      origin = found;
+    } else if (given !== undefined) {
+      origin = given;
+    } else {
+      throw new TypeError("there is no page here to take an origin from: pass one as `origin`");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      throw new TypeError("the origin is not an address");
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== origin.replace(/\/$/, "")) {
+      throw new TypeError("the origin must be an http or https origin alone, with no path, query, fragment or credentials");
+    }
+    building = { origin: parsed.origin, fetch: fetchOf(options?.fetch) };
+    const ship = new Ship({ url: parsed.origin, token: "" });
+    return Object.freeze({
+      call: (agent: string, iface: string, method: string, body: unknown, callOptions?: CallOptions) => ship.call(agent, iface, method, body, callOptions),
+      logEntries: (agent: string, iface: string, logOptions?: LogOptions) => ship.logEntries(agent, iface, logOptions),
+      logCheckpoint: (agent: string, iface: string, callOptions?: CallOptions) => ship.logCheckpoint(agent, iface, callOptions),
+      logFollow: (agent: string, iface: string, followOptions?: FollowOptions) => ship.logFollow(agent, iface, followOptions),
+      leave: (callOptions?: CallOptions) => ship.#leave(callOptions),
+    });
+  }
 
   /** Throws a `TypeError` for options that cannot work (an address that is not http or https, a token no ship gives, no `fetch`). */
   constructor(options: ShipOptions) {
+    const here = building;
+    building = undefined;
+    if (here !== undefined) {
+      this.url = here.origin;
+      this.ship = undefined;
+      this.#root = `${here.origin}/_ship`;
+      this.#token = undefined;
+      this.#fetch = here.fetch;
+      this.#here = true;
+      return;
+    }
     // Each option is read once, here, and the default `fetch` taken once.
     const { url, ship, token, fetch } = options;
     this.#root = rootOf(url, ship);
@@ -277,6 +367,36 @@ export class Ship {
     this.ship = ship;
     this.#token = token;
     this.#fetch = fetchOf(fetch);
+    this.#here = false;
+  }
+
+  /** Where a described interface of `agent` is reached: the JSON door's address for it, or in a page its own address's. `agent` is checked as a name either way. */
+  #door(agent: string, iface: string, secrets: Secrets): string {
+    const named = part(agent, secrets);
+    return this.#here ? `${this.#root}/api/${part(iface, secrets)}` : `${this.#root}/agents/${named}/api/${part(iface, secrets)}`;
+  }
+
+  /**
+   * What every request carries: the token in the Authorization header, or in a page the page's own
+   * session cookie, which the browser adds, with `mode: "same-origin"` and `referrerPolicy:
+   * "same-origin"` (so that a request other than `GET` says the page's own origin in `Origin`,
+   * where a browser sends no `Sec-Fetch-Site`; under the page's `no-referrer` it would say `null`).
+   */
+  #init(method: string, headers: Record<string, string>, body?: string): RequestInit {
+    if (this.#here) {
+      return { method, headers, credentials: "same-origin", mode: "same-origin", referrerPolicy: "same-origin", ...(body === undefined ? {} : { body }) };
+    }
+    return { method, headers: { ...headers, Authorization: `Bearer ${this.#token ?? ""}` }, ...(body === undefined ? {} : { body }) };
+  }
+
+  /** In a page, end its session (`PageShip.leave`). */
+  async #leave(options: CallOptions | undefined): Promise<void> {
+    const signal = options?.signal;
+    const secrets = { token: this.#token };
+    const answer = await exchange(this.#fetch, `${this.#root}/leave`, this.#init("POST", {}), signal, secrets);
+    if (answer.status !== 204) {
+      throw failureOf(answer, secrets, "signin");
+    }
   }
 
   /**
@@ -293,10 +413,9 @@ export class Ship {
   async call(agent: string, iface: string, method: string, body: unknown, options?: CallOptions): Promise<unknown> {
     const signal = options?.signal;
     const secrets = { token: this.#token };
-    const url = `${this.#root}/agents/${part(agent, secrets)}/api/${part(iface, secrets)}/${part(method, secrets)}`;
+    const url = `${this.#door(agent, iface, secrets)}/${part(method, secrets)}`;
     const text = jsonOf(body, secrets);
-    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${this.#token}` };
-    const answer = await exchange(this.#fetch, url, { method: "POST", headers, body: text }, signal, secrets);
+    const answer = await exchange(this.#fetch, url, this.#init("POST", { "Content-Type": "application/json" }, text), signal, secrets);
     return replyOf(answer, secrets, "call");
   }
 
@@ -321,10 +440,10 @@ export class Ship {
     const secrets = { token: this.#token };
     const { after, maxBytes, waitSeconds, signal } = readOptions(options, secrets, (given: LogOptions) => ({ after: given.after, maxBytes: given.maxBytes, waitSeconds: given.waitSeconds, signal: given.signal }));
     const from = seqOf(after, secrets);
-    let url = `${this.#root}/agents/${part(agent, secrets)}/api/${part(iface, secrets)}/log/entries?after=${from}`;
+    let url = `${this.#door(agent, iface, secrets)}/log/entries?after=${from}`;
     if (maxBytes !== undefined) url += `&max_bytes=${wholeOf(maxBytes, "maxBytes", 0, secrets)}`;
     if (waitSeconds !== undefined) url += `&wait=${wholeOf(waitSeconds, "waitSeconds", 0, secrets)}`;
-    const answer = await exchange(this.#fetch, url, { method: "GET", headers: { Authorization: `Bearer ${this.#token}` } }, signal, secrets);
+    const answer = await exchange(this.#fetch, url, this.#init("GET", {}), signal, secrets);
     if (answer.status === 410 && isJson(answer.contentType)) {
       const gone = objectOf(parseJson(answer.bytes));
       // A trim, and nothing that says otherwise: what is handed out is made here, from the one
@@ -358,8 +477,8 @@ export class Ship {
   async #logCheckpoint(agent: string, iface: string, options: CallOptions | undefined): Promise<Answered<LogCheckpoint | undefined>> {
     const secrets = { token: this.#token };
     const { signal } = readOptions(options, secrets, (given: CallOptions) => ({ signal: given.signal }));
-    const url = `${this.#root}/agents/${part(agent, secrets)}/api/${part(iface, secrets)}/log/checkpoint`;
-    const answer = await exchange(this.#fetch, url, { method: "GET", headers: { Authorization: `Bearer ${this.#token}` } }, signal, secrets);
+    const url = `${this.#door(agent, iface, secrets)}/log/checkpoint`;
+    const answer = await exchange(this.#fetch, url, this.#init("GET", {}), signal, secrets);
     if (answer.status !== 200) {
       throw logFailure(answer, secrets);
     }
@@ -422,7 +541,7 @@ export class Ship {
           return got;
         } catch (error) {
           if (signal?.aborted) return undefined;
-          if (!(error instanceof ShipError) || (error.kind !== "no-answer" && !ASK_AGAIN.has(error))) throw error;
+          if (!(error instanceof ShipError) || !mayAskAgain(error)) throw error;
           await sleep(error.retryAfterSeconds ?? pause, signal);
           if (error.retryAfterSeconds === undefined) pause = Math.min(pause * 2, FOLLOW_PAUSE_MOST);
         }
@@ -498,8 +617,7 @@ export class Ship {
     let url = `${this.#root}/ask/${part(other, secrets)}/${part(agent, secrets)}/api/${part(iface, secrets)}/${part(method, secrets)}`;
     if (withinSeconds !== undefined) url += `?within=${wholeOf(withinSeconds, "withinSeconds", 1, secrets)}`;
     const text = jsonOf(body, secrets);
-    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${this.#token}` };
-    const answer = await exchange(this.#fetch, url, { method: "POST", headers, body: text }, signal, secrets, true);
+    const answer = await exchange(this.#fetch, url, this.#init("POST", { "Content-Type": "application/json" }, text), signal, secrets, true);
     return replyOf(answer, secrets, "ask");
   }
 
@@ -507,8 +625,7 @@ export class Ship {
   async signOut(options?: CallOptions): Promise<void> {
     const signal = options?.signal;
     const secrets = { token: this.#token };
-    const headers = { Authorization: `Bearer ${this.#token}` };
-    const answer = await exchange(this.#fetch, `${this.#root}/signout`, { method: "POST", headers }, signal, secrets);
+    const answer = await exchange(this.#fetch, `${this.#root}/signout`, this.#init("POST", {}), signal, secrets);
     if (answer.status !== 204) {
       throw failureOf(answer, secrets, "signin");
     }
@@ -739,6 +856,15 @@ function objectOf(value: unknown): Record<string, unknown> | undefined {
  * where it is made. (A refused redirect, or anything else sorted as `failed`, is never in it.)
  */
 const ASK_AGAIN: WeakSet<ShipError> = new WeakSet();
+
+/**
+ * Whether a log read that failed with `error` may be asked again after a pause, as `logFollow`
+ * asks again: it met no answer at all, or the log route's own 503. Anything else (a 503 the
+ * platform reached by following a redirect among it) may not.
+ */
+export function mayAskAgain(error: unknown): boolean {
+  return error instanceof ShipError && (error.kind === "no-answer" || ASK_AGAIN.has(error));
+}
 
 /** What a log route's answer that is not the answer stands for; a 503 of its own is marked as one following may ask again after. */
 function logFailure(answer: Answer, secrets: Secrets): ShipFault | ShipError {

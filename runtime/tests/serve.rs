@@ -715,3 +715,68 @@ fn a_ship_whose_lookup_point_was_killed_and_started_again_is_found_again_before_
         return;
     }
 }
+
+/// A walk-through started on `dir`, owned, with `~sampel-palnet`'s program stopped (`SIGSTOP`)
+/// the moment the last guestbook step has said its last line: from there the first request the
+/// walk-through makes of that ship is the first page step's, and it waits for an answer that does
+/// not come. Returns the walk-through and that program's number.
+fn walk_through_stalled_at_the_page_steps(dir: &Path) -> (Owned, i32) {
+    let mut command = serve();
+    command.args(["--two-ships", &dir.to_string_lossy(), "--then-stop"]);
+    for (flag, name) in [("--kernel", "kernel"), ("--counter", "counter"), ("--tally", "tally")] {
+        command.args([flag, &wasm(name).to_string_lossy()]);
+    }
+    let mut owned = Owned::start(command);
+    // Found once its programs are running, so that stopping it later takes no looking.
+    // (Looked for once the ship has been started for the last time: it is started again in step 6.)
+    owned.wait_for("the last guestbook step", |line| line.starts_with("Guestbook step 3 of 3: ").then_some(()));
+    let first = format!("{}/sampel-palnet", dir.file_name().unwrap().to_string_lossy());
+    let running = any_running_in(dir);
+    let pid: i32 = running
+        .iter()
+        .find(|line| line.split_whitespace().any(|word| word.ends_with(&first)))
+        .and_then(|line| line.split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("~sampel-palnet's program among {running:?}"));
+    owned.wait_for("the last guestbook step's last line", |line| line.ends_with(": the command did not run.").then_some(()));
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    owned.wait_for("the first page step", |line| line.starts_with("Page step 1 of 2: ").then_some(()));
+    (owned, pid)
+}
+
+#[test]
+fn ctrl_c_during_a_page_step_stops_the_walk_through_as_stopped() {
+    let dir = TempDir::new("page-stop");
+    let (mut owned, pid) = walk_through_stalled_at_the_page_steps(&dir.0);
+    // Ctrl-C, as a terminal sends it, to the whole group; the stalled ship let go to take it.
+    // The page step's request is cut short by it, and that is a stop (130), not a failed step.
+    unsafe {
+        libc::kill(-(owned.child.id() as i32), libc::SIGINT);
+        libc::kill(pid, libc::SIGCONT);
+    }
+    let said = owned.finish(Duration::from_secs(120));
+    let left = any_running_in(&dir.0);
+    assert!(left.is_empty(), "still running: {left:?}");
+    let status = owned.reap();
+    assert_eq!(status.code(), Some(130), "{said}");
+    assert!(said.contains("Stopped part way through page step "), "{said}");
+    assert!(!said.contains("did not work"), "{said}");
+}
+
+#[test]
+fn a_page_request_that_gets_no_answer_fails_its_step_at_the_steps_deadline() {
+    let dir = TempDir::new("page-stall");
+    // The stalled program's number is not kept: it goes with the walk-through, which stops it.
+    let (mut owned, _) = walk_through_stalled_at_the_page_steps(&dir.0);
+    // No answer comes: the step's one deadline (a minute) ends the request, and the step fails.
+    let started = Instant::now();
+    let said = owned.finish(Duration::from_secs(150));
+    let waited = started.elapsed();
+    let left = any_running_in(&dir.0);
+    assert!(left.is_empty(), "still running: {left:?}");
+    let status = owned.reap();
+    assert_eq!(status.code(), Some(1), "{said}");
+    // (Which of the step's requests it was depends on how far the step got before the ship
+    // stopped answering.)
+    assert!(said.contains("Page step 1 of 2 did not work: ~sampel-palnet could not be asked for ") && said.contains("timed out"), "{said}");
+    assert!(waited < Duration::from_secs(120), "{waited:?}");
+}
