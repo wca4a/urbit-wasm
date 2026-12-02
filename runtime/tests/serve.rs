@@ -94,7 +94,12 @@ impl Owned {
 
     /// The first line, from here on, that `find` makes something of, within 60 seconds.
     fn wait_for<T>(&mut self, what: &str, find: impl Fn(&str) -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        self.wait_for_within(what, Duration::from_secs(60), find)
+    }
+
+    /// The first line, from here on, that `find` makes something of, within `limit`.
+    fn wait_for_within<T>(&mut self, what: &str, limit: Duration, find: impl Fn(&str) -> Option<T>) -> T {
+        let deadline = Instant::now() + limit;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let line = self.lines.recv_timeout(left).unwrap_or_else(|_| panic!("never printed: {what}\n{}", self.seen.join("\n")));
@@ -729,7 +734,10 @@ fn walk_through_stalled_at_the_page_steps(dir: &Path) -> (Owned, i32) {
     let mut owned = Owned::start(command);
     // Found once its programs are running, so that stopping it later takes no looking.
     // (Looked for once the ship has been started for the last time: it is started again in step 6.)
-    owned.wait_for("the last guestbook step", |line| line.starts_with("Guestbook step 3 of 3: ").then_some(()));
+    // This line comes only after the whole walk-through up to there: run by itself, the debug
+    // walk-through was seen to print it 59.5 seconds after it started, so 60 seconds left half a
+    // second to spare. The limit only bounds the waiting; it is not what is tested here.
+    owned.wait_for_within("the last guestbook step", Duration::from_secs(300), |line| line.starts_with("Guestbook step 3 of 3: ").then_some(()));
     let first = format!("{}/sampel-palnet", dir.file_name().unwrap().to_string_lossy());
     let running = any_running_in(dir);
     let pid: i32 = running
