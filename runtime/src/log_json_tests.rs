@@ -561,6 +561,190 @@ fn the_owner_alone_renders_a_log_through_read() {
     }
 }
 
+/// The probe agent (`agents/probe`, for the real-browser test) refuses an agent on its own ship
+/// that is not the owner, even one the owner let read its interface: its own `owner-only` fault,
+/// from its own handler; and answers the owner the same question.
+#[test]
+fn the_probe_refuses_another_agent_with_its_own_fault() {
+    let dir = TempDir::new("probe-owner");
+    let rt = Runtime::open(&dir.0, fast()).unwrap();
+    let kernel = rt.add_module(&wasm("kernel")).unwrap();
+    rt.create_ship("~zod", &kernel).unwrap();
+    let probe = rt.add_module(&wasm("probe")).unwrap();
+    rt.install("~zod", "probe", &probe, &providing(&["probe"])).unwrap();
+    // `State`, as a typed question: an empty body.
+    let asked = Call { method: "State".into(), body: Vec::new(), json: false }.encode_to_vec();
+    let asker = rt.add_module(&prober("probe", "probe", &asked)).unwrap();
+    let uses = vec![Use { agent: "probe".into(), interface: "probe".into(), read: true, send: false, ship: String::new(), ask: false }];
+    rt.install("~zod", "asker", &asker, &Manifest { provides: providing(&["asker"]).provides, uses }).unwrap();
+    let answered = rt.deliver("~zod", "asker", b"").unwrap().reply;
+    match CallReply::decode(&*answered).unwrap().result {
+        Some(call_reply::Result::Fault(fault)) => assert_eq!((fault.code.as_str(), fault.message.as_str()), ("owner-only", "only the ship's owner may use the probe")),
+        other => panic!("{other:?}"),
+    }
+    // The owner, asking the same: answered.
+    match CallReply::decode(&*rt.read("~zod", "probe", "probe", &asked).unwrap()).unwrap().result {
+        Some(call_reply::Result::Body(_)) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A module whose command stores `value` under the key `seen` and answers nothing: what an earlier
+/// module under the probe's name could have left.
+fn seen_writer(value: &[u8]) -> Vec<u8> {
+    let wat = format!(
+        "(module (import \"host\" \"kv_put\" (func $put (param i32 i32 i32 i32))) (memory (export \"memory\") 2) (data (i32.const 16) \"seen\") (data (i32.const 64) \"{}\") (func (export \"alloc\") (param i32) (result i32) (i32.const 8192)) (func (export \"handle\") (param i32 i32) (result i64) (call $put (i32.const 16) (i32.const 4) (i32.const 64) (i32.const {})) (i64.const 0)))",
+        wat_bytes(value),
+        value.len()
+    );
+    wat::parse_str(wat).unwrap()
+}
+
+/// A module whose command stores under `seen` a `Seen` of `count` one-byte notes (`x`) and the empty
+/// name written out (`0x12 0x00`): `3 * count + 2` bytes, made in the module's memory by a loop so
+/// that a value near the 1 MiB limit of one stored value costs nothing to carry.
+fn seen_filler(count: u32) -> Vec<u8> {
+    let length = 3 * count + 2;
+    let pages = (65536 + length).div_ceil(65536) + 1;
+    let wat = format!(
+        "(module (import \"host\" \"kv_put\" (func $put (param i32 i32 i32 i32))) (memory (export \"memory\") {pages}) (data (i32.const 16) \"seen\") \
+         (func (export \"alloc\") (param i32) (result i32) (i32.const 4096)) \
+         (func (export \"handle\") (param i32 i32) (result i64) (local $i i32) (local $at i32) (local.set $at (i32.const 65536)) \
+         (block $done (loop $more (br_if $done (i32.ge_u (local.get $i) (i32.const {count}))) \
+         (i32.store8 (local.get $at) (i32.const 10)) (i32.store8 offset=1 (local.get $at) (i32.const 1)) (i32.store8 offset=2 (local.get $at) (i32.const 120)) \
+         (local.set $at (i32.add (local.get $at) (i32.const 3))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more))) \
+         (i32.store8 (local.get $at) (i32.const 18)) (i32.store8 offset=1 (local.get $at) (i32.const 0)) \
+         (call $put (i32.const 16) (i32.const 4) (i32.const 65536) (i32.const {length})) (i64.const 0)))"
+    );
+    wat::parse_str(wat).unwrap()
+}
+
+/// A protobuf field holding `bytes`, as the probe's `Seen` and `NextRequest` write a string.
+fn string_field(number: u8, bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(number << 3 | 2);
+    let mut length = bytes.len();
+    while length >= 0x80 {
+        out.push((length as u8 & 0x7f) | 0x80);
+        length >>= 7;
+    }
+    out.push(length as u8);
+    out.extend_from_slice(bytes);
+}
+
+/// The probe's `Seen` read back by hand: its notes and its name.
+fn seen_of(bytes: &[u8]) -> (Vec<String>, String) {
+    let (mut notes, mut name, mut at) = (Vec::new(), String::new(), 0);
+    while at < bytes.len() {
+        let tag = bytes[at];
+        at += 1;
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            let byte = bytes[at];
+            at += 1;
+            length |= ((byte & 0x7f) as usize) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                break;
+            }
+        }
+        let text = String::from_utf8(bytes[at..at + length].to_vec()).unwrap();
+        at += length;
+        match tag {
+            0x0a => notes.push(text),
+            0x12 => name = text,
+            other => panic!("an unexpected field {other:#x}"),
+        }
+    }
+    (notes, name)
+}
+
+/// What an earlier module left under `seen` that decodes but is out of bounds is held to the
+/// probe's bounds when the probe, replacing it under the same name, loads it: a note over 512 bytes
+/// dropped, the last 64 notes kept, a name over 64 bytes made empty; and still within them after a
+/// `Next`. A stored value longer than the probe could have written (33,026 bytes) is not decoded at
+/// all, up to one near the 1 MiB limit of a stored value, on a runtime whose agents have 8 MiB of
+/// memory.
+#[test]
+fn the_probe_holds_what_an_earlier_module_left_to_its_bounds() {
+    let dir = TempDir::new("probe-bounds");
+    let rt = Runtime::open(&dir.0, Config { max_memory_bytes: 8 << 20, ..fast() }).unwrap();
+    let kernel = rt.add_module(&wasm("kernel")).unwrap();
+    rt.create_ship("~zod", &kernel).unwrap();
+    let probe = rt.add_module(&wasm("probe")).unwrap();
+    let state = || match rt.call_method("~zod", "probe", "probe", "State", b"", Encoding::Protobuf).unwrap() {
+        api::Called::Reply(body) => seen_of(&body),
+        other => panic!("{other:?}"),
+    };
+    let cases: Vec<(&str, Vec<String>, String, Vec<String>)> = vec![
+        ("65 short notes", (0..65).map(|n| format!("note {n}")).collect(), "a name".into(), (1..65).map(|n| format!("note {n}")).collect()),
+        ("one 513-byte note", vec!["before".into(), "x".repeat(513), "after".into()], String::new(), vec!["before".into(), "after".into()]),
+        ("a 65-byte name", vec!["kept".into()], "n".repeat(65), vec!["kept".into()]),
+    ];
+    for (what, notes, name, kept) in cases {
+        let mut value = Vec::new();
+        for note in &notes {
+            string_field(1, note.as_bytes(), &mut value);
+        }
+        string_field(2, name.as_bytes(), &mut value);
+        let writer = rt.add_module(&seen_writer(&value)).unwrap();
+        rt.install("~zod", "probe", &writer, &providing(&["probe"])).unwrap();
+        rt.deliver("~zod", "probe", b"").unwrap();
+        rt.install("~zod", "probe", &probe, &providing(&["probe"])).unwrap();
+        let held = if name.len() > 64 { String::new() } else { name.clone() };
+        assert_eq!(state(), (kept.clone(), held), "{what}");
+        let mut next = Vec::new();
+        string_field(1, b"next", &mut next);
+        assert!(matches!(rt.call_method("~zod", "probe", "probe", "Next", &next, Encoding::Protobuf).unwrap(), api::Called::Reply(_)), "{what}");
+        assert_eq!(state(), (kept, "next".to_string()), "{what}");
+    }
+    // One-byte notes and the empty name written out: exactly the most the probe can write, then
+    // one note more, then near the 1 MiB limit of one stored value.
+    let exact = (33_026 - 2) / 3;
+    assert_eq!(3 * exact + 2, 33_026);
+    let near = ((1u32 << 20) - 2) / 3;
+    assert!(3 * near + 2 <= 1 << 20 && 3 * (near + 1) + 2 > 1 << 20);
+    for (what, count, kept) in [("exactly the bound", exact, 64), ("one note over the bound", exact + 1, 0), ("near the 1 MiB limit", near, 0)] {
+        let filler = rt.add_module(&seen_filler(count)).unwrap();
+        rt.install("~zod", "probe", &filler, &providing(&["probe"])).unwrap();
+        rt.deliver("~zod", "probe", b"").unwrap();
+        rt.install("~zod", "probe", &probe, &providing(&["probe"])).unwrap();
+        assert_eq!(state(), (vec!["x".to_string(); kept], String::new()), "{what}");
+        let mut next = Vec::new();
+        string_field(1, b"next", &mut next);
+        assert!(matches!(rt.call_method("~zod", "probe", "probe", "Next", &next, Encoding::Protobuf).unwrap(), api::Called::Reply(_)), "{what}");
+        assert_eq!(state(), (vec!["x".to_string(); kept], "next".to_string()), "{what}");
+    }
+    // The near-1 MiB value written again, the probe put back over it, and the same ship's file
+    // opened again with a fuel budget of 1,000,000 an event: the probe never loads the value (the
+    // host answers with its length alone), so the budget is enough.
+    let filler = rt.add_module(&seen_filler(near)).unwrap();
+    rt.install("~zod", "probe", &filler, &providing(&["probe"])).unwrap();
+    rt.deliver("~zod", "probe", b"").unwrap();
+    rt.install("~zod", "probe", &probe, &providing(&["probe"])).unwrap();
+    drop(rt);
+    let rt = Runtime::open(&dir.0, Config { max_memory_bytes: 8 << 20, fuel_per_event: 1_000_000, ..fast() }).unwrap();
+    let state = |ship: &str| match rt.call_method(ship, "probe", "probe", "State", b"", Encoding::Protobuf).unwrap() {
+        api::Called::Reply(body) => seen_of(&body),
+        other => panic!("{other:?}"),
+    };
+    let mut next = Vec::new();
+    string_field(1, b"small", &mut next);
+    let next = |ship: &str| rt.call_method(ship, "probe", "probe", "Next", &next, Encoding::Protobuf);
+    // First, on a fresh ship at the same budget, an empty probe answers both: the budget itself is
+    // enough.
+    let kernel = rt.add_module(&wasm("kernel")).unwrap();
+    rt.create_ship("~nec", &kernel).unwrap();
+    rt.install("~nec", "probe", &rt.add_module(&wasm("probe")).unwrap(), &providing(&["probe"])).unwrap();
+    assert_eq!(state("~nec"), (vec![], String::new()));
+    assert!(matches!(next("~nec"), Ok(api::Called::Reply(_))));
+    assert_eq!(state("~nec"), (vec![], "small".to_string()));
+    // Then the ship holding the near-1 MiB value: nothing kept, `Next` takes, and the new name.
+    assert_eq!(state("~zod"), (vec![], String::new()));
+    let nexted = next("~zod");
+    assert!(matches!(nexted, Ok(api::Called::Reply(_))), "{nexted:?}");
+    assert_eq!(state("~zod"), (vec![], "small".to_string()));
+}
+
 // The entries and checkpoint routes.
 
 #[test]

@@ -38,13 +38,14 @@ fn wasm(name: &str) -> Vec<u8> {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let status = Command::new(cargo)
             .current_dir(workspace())
-            .args(["build", "-p", "kernel", "-p", "counter", "-p", "tally", "-p", "guestbook", "-p", "kit", "--release"])
+            .args(["build", "-p", "kernel", "-p", "counter", "-p", "tally", "-p", "guestbook", "-p", "kit", "-p", "probe", "--release"])
             .args(["--target", "wasm32-unknown-unknown", "--target-dir", "target/wasm"])
             .status()
             .expect("run cargo");
         assert!(status.success(), "building the kernel and agents failed");
     });
-    fs::read(workspace().join(format!("target/wasm/wasm32-unknown-unknown/release/{name}.wasm"))).unwrap()
+    let path = workspace().join(format!("target/wasm/wasm32-unknown-unknown/release/{name}.wasm"));
+    fs::read(&path).unwrap_or_else(|why| panic!("the {name} module is not at {} ({why}): it is built with the kernel and the other agents for wasm32", path.display()))
 }
 
 struct TempDir(PathBuf);
@@ -146,6 +147,8 @@ fn small_page(words: &str) -> Vec<u8> {
 /// either shows.
 const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
 const APP_API_POLICY: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+/// The connection allowlist every answer with the page policy carries, and no other.
+const PAGE_ALLOWLIST: &str = "(response-origin)";
 const SHIP_PAGE_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
 
 /// An answer: its status, its headers (names in lower case), and its body.
@@ -931,6 +934,10 @@ fn every_answer_at_an_app_address_keeps_the_page_to_itself() {
         assert_eq!(answer.header("x-content-type-options"), Some("nosniff"), "{what}");
         assert_eq!(answer.header("cache-control"), Some("no-store"), "{what}");
         assert_eq!(answer.headers.iter().filter(|(name, _)| name == "content-security-policy").count(), 1, "{what}");
+        // The allowlist with the page policy, exactly once; with any other policy, none.
+        let allowlists: Vec<&str> = answer.headers.iter().filter(|(name, _)| name == "connection-allowlist").map(|(_, value)| value.as_str()).collect();
+        let expected: &[&str] = if policy == PAGE_POLICY { &[PAGE_ALLOWLIST] } else { &[] };
+        assert_eq!(allowlists, expected, "{what}");
     };
     let types: HashMap<&str, &str> = [("app.js", "text/javascript; charset=utf-8"), ("index.html", "text/html; charset=utf-8"), ("lib/guestbook.js", "text/javascript; charset=utf-8"), ("lib/ship.js", "text/javascript; charset=utf-8"), ("style.css", "text/css; charset=utf-8")].into();
     for (path, body) in page_files() {
@@ -958,7 +965,11 @@ fn every_answer_at_an_app_address_keeps_the_page_to_itself() {
     page_headers(&early, PAGE_POLICY, "a body not sent with a length");
     // The ship's own address keeps its own headers for the same refusal.
     let ship = site.at("zod", "POST", "/agents/book/api/guestbook/Lookup", &[("Transfer-Encoding", "chunked")], b"");
-    assert_eq!((ship.status, ship.header("content-security-policy"), ship.header("cross-origin-opener-policy")), (501, None, None));
+    assert_eq!((ship.status, ship.header("content-security-policy"), ship.header("cross-origin-opener-policy"), ship.header("connection-allowlist")), (501, None, None, None));
+    // Nor does anything at the ship's own address carry the allowlist: its page, signed in or not.
+    for answer in [site.home(), site.at("zod", "GET", "/", &[], b""), site.at("zod", "GET", "/signin", &[], b"")] {
+        assert_eq!(answer.header("connection-allowlist"), None, "{}", answer.status);
+    }
     // No service worker: after the Authorization check, any request saying it is for one is
     // refused, whatever its path.
     for path in ["/app.js", "/sw.js", "/", "/_ship/api/guestbook/Lookup"] {
@@ -1398,4 +1409,68 @@ fn behind_tls_cookies_are_host_locked_so_no_page_beside_the_ship_can_plant_one()
     // Leaving clears the host-locked name.
     let left = at("book-0-zod", "POST", "/_ship/leave", &[("Cookie", &format!("__Host-ship_page={book}")), ("Sec-Fetch-Site", "same-origin")], b"");
     assert!(left.header("set-cookie") == Some("__Host-ship_page=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"), "leaving clears the host-locked page cookie");
+}
+
+/// The probe's page files, as they are on disk.
+fn probe_files() -> Vec<(String, Vec<u8>)> {
+    let dir = workspace().join("agents/probe/page");
+    ["app.js", "index.html", "lib/ship.js", "probe.js"].iter().map(|path| (path.to_string(), fs::read(dir.join(path)).unwrap())).collect()
+}
+
+/// The probe agent, which the real-browser test (`tests/browser.rs`) drives: its page whole in its
+/// module and served under the page policy and the allowlist; a note of at most 512 bytes, the
+/// last 64 kept; a name of at most 64 bytes; and its owner answered at the ship's own address and
+/// from its page, which calls as the owner.
+#[test]
+fn the_probe_keeps_its_notes_in_bounds_and_its_page_is_served_whole() {
+    let site = site("probe");
+    let probe = site.rt.add_module(&wasm("probe")).unwrap();
+    let manifest = Manifest { provides: vec![Provide { interface: "probe".into(), public: false, remote: false, asked: false }], uses: vec![] };
+    site.rt.install("~zod", "probe", &probe, &manifest).unwrap();
+    // Its page, in its module, as on disk.
+    let page = Page::decode(&*sections(&wasm("probe"), "ship.page.v1").remove(0)).unwrap();
+    let mut carried: Vec<(String, Vec<u8>)> = page.files.into_iter().map(|file| (file.path, file.body)).collect();
+    carried.sort();
+    assert_eq!(carried, probe_files());
+    // Served at its own address, each file under the page policy and the allowlist.
+    let token = site.open("probe");
+    for (path, body) in probe_files() {
+        let answer = site.page("probe", &token, "GET", &format!("/{path}"), &[], b"");
+        assert_eq!((answer.status, &answer.body), (200, &body), "{path}");
+        assert_eq!((answer.header("content-security-policy"), answer.header("connection-allowlist")), (Some(PAGE_POLICY), Some(PAGE_ALLOWLIST)), "{path}");
+    }
+    // The owner, at the ship's own address.
+    let auth = format!("Bearer {}", site.token);
+    let owner = |method: &str, body: String| site.at("zod", "POST", &format!("/agents/probe/api/probe/{method}"), &[("Authorization", &auth), ("Content-Type", "application/json")], body.as_bytes());
+    let state = |answer: Answer| -> (Vec<String>, String) {
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        let seen: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let notes = seen["notes"].as_array().map(|notes| notes.iter().map(|note| note.as_str().unwrap().to_string()).collect()).unwrap_or_default();
+        (notes, seen["name"].as_str().unwrap_or_default().to_string())
+    };
+    let note = |text: &str| owner("Note", serde_json::json!({ "text": text }).to_string());
+    assert_eq!(state(owner("State", "{}".into())), (vec![], String::new()));
+    assert_eq!(note(&"x".repeat(512)).status, 200);
+    let refused = note(&"x".repeat(513));
+    assert!(refused.status != 200 && refused.text().contains("too-long"), "{} {}", refused.status, refused.text());
+    // Counted in bytes, not characters: 171 three-byte characters are 513 bytes.
+    assert!(note(&"\u{2026}".repeat(171)).text().contains("too-long"));
+    assert_eq!(note(&"\u{2026}".repeat(170)).status, 200);
+    for n in 0..70 {
+        assert_eq!(note(&format!("note {n}")).status, 200);
+    }
+    let (notes, _) = state(owner("State", "{}".into()));
+    assert_eq!(notes, (6..70).map(|n| format!("note {n}")).collect::<Vec<_>>(), "the last 64, oldest first");
+    let next = |name: &str| owner("Next", serde_json::json!({ "name": name }).to_string());
+    assert_eq!(next(&"n".repeat(64)).status, 200);
+    let refused = next(&"n".repeat(65));
+    assert!(refused.status != 200 && refused.text().contains("too-long"), "{} {}", refused.status, refused.text());
+    assert_eq!(state(owner("State", "{}".into())).1, "n".repeat(64));
+    // From its page, which calls as the owner.
+    assert_eq!(site.call("probe", &token, "/_ship/api/probe/Note", r#"{"text": "from the page"}"#).status, 200);
+    let (notes, name) = state(site.call("probe", &token, "/_ship/api/probe/State", "{}"));
+    assert_eq!((notes.last().map(String::as_str), name), (Some("from the page"), "n".repeat(64)));
+    // Another app's session is nothing at the probe's address.
+    let book = site.open("book");
+    assert_eq!(site.call("probe", &book, "/_ship/api/probe/State", "{}").status, 401);
 }

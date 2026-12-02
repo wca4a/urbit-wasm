@@ -64,6 +64,10 @@ const HOST_SUFFIX: &str = ".localhost";
 /// walk-through checks it rather than trusting it.
 const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
 
+/// The connection allowlist sent with every answer under the page policy, written out here apart
+/// from the server's in the same way.
+const PAGE_ALLOWLIST: &str = "(response-origin)";
+
 /// A second guestbook on the first ship, with the same page, to try the walls between two apps.
 const SECOND_BOOK: &str = "visitors";
 
@@ -1741,16 +1745,22 @@ fn page_open(browser: &Browser, device_token: &str, earlier: &str) -> Done<Strin
     if header(&headers, "content-security-policy") != PAGE_POLICY {
         return failed(format!("the guestbook's page has the policy \"{}\", not the page policy", header(&headers, "content-security-policy")));
     }
+    let allowlists: Vec<&str> = headers.iter().filter(|(key, _)| key == "connection-allowlist").map(|(_, value)| value.as_str()).collect();
+    if allowlists != [PAGE_ALLOWLIST] {
+        return failed(format!("the guestbook's page carries the connection allowlist {allowlists:?}, not \"{PAGE_ALLOWLIST}\" once"));
+    }
     println!("  The page itself (GET /, {status}, {}, {} bytes), under the page policy (checked, as it is printed):", header(&headers, "content-type"), body.len());
     println!("    Content-Security-Policy: {}", header(&headers, "content-security-policy"));
+    println!("    Connection-Allowlist: {}", header(&headers, "connection-allowlist"));
     println!("  The page policy restricts scripts, styles, images, fonts, frames, fetches and forms by CSP");
-    println!("  source matching, disables workers, and asks the browser to block WebRTC. A browser that does");
-    println!("  not enforce that directive leaves WebRTC unrestricted, and the Chromium this was tried in did");
-    println!("  not enforce it: there a page could begin WebRTC connectivity checks, which can reach an address");
-    println!("  the page names. On a page served over plain HTTP, source matching also permits requests to the");
-    println!("  same host name over HTTPS. The page cannot be put in a frame. It can");
-    println!("  still send the browser itself to another address, as any link does, and such a move can carry");
-    println!("  information in the address: that is not sealed here.");
+    println!("  source matching, and the page cannot be put in a frame. With every page the ship also sends");
+    println!("  the connection allowlist above: a browser that enforces it lets the page open connections only");
+    println!("  to its own address, so that it cannot send the browser to another address, reach a STUN server");
+    println!("  or a peer address it names over WebRTC, or have the browser connect to or look up another host");
+    println!("  ahead of time. Chrome 158 enforced it in every case tried; Firefox and Safari were not tried. A");
+    println!("  browser that does not enforce it leaves three ways out: moving the browser to another address,");
+    println!("  WebRTC, and connecting to or looking up another host ahead of time. This walk-through checks");
+    println!("  that the header is sent; it does not itself run a browser.");
     for path in ["/app.js", "/style.css", "/lib/ship.js"] {
         let (status, headers, body) = browser.send(&browser.app("book"), "GET", path, &[("Cookie", &session)], b"")?;
         if status != 200 {

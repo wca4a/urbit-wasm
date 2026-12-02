@@ -1,0 +1,33 @@
+// The probe agent's one interface. The probe is for the tests of app pages in a real browser:
+// its page tries one way out of the page at a time and notes here what it saw.
+syntax = "proto3";
+
+package probe;
+
+import "google/protobuf/empty.proto";
+
+// Notes from the page, and the name of what the page is to try on its next load. Owner only:
+// the owner, and the owner's page, which calls as the owner.
+service Probe {
+  // Keep a note: at most 512 bytes. The agent keeps the last 64.
+  rpc Note(NoteRequest) returns (google.protobuf.Empty);
+  // Say what the page is to try on its next load: at most 64 bytes, empty for nothing.
+  rpc Next(NextRequest) returns (google.protobuf.Empty);
+  // The notes kept, oldest first, and the name the page is to try.
+  rpc State(google.protobuf.Empty) returns (Seen) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+message NoteRequest {
+  string text = 1;
+}
+
+message NextRequest {
+  string name = 1;
+}
+
+message Seen {
+  repeated string notes = 1;
+  string name = 2;
+}

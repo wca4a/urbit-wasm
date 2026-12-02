@@ -1085,3 +1085,134 @@ fn the_guestbook_pages_scripts_are_the_client_with_its_types_taken_out() {
         assert_eq!(fs::read(&out).unwrap(), fs::read(page.join(to)).unwrap(), "{to} is not what the command makes from {from}: run it again (see the README, An app's page)");
     }
 }
+
+#[test]
+fn the_probe_pages_client_is_the_client_with_its_types_taken_out() {
+    if !node_here() {
+        return;
+    }
+    // The probe's page (agents/probe, for tests/browser.rs) carries the same file, held the same way.
+    let dir = TempDir::new("stripped-probe");
+    let out = dir.0.join("ship.js");
+    node(&[&os("tools/strip.mjs"), &os("ship.ts"), out.as_os_str()], &[]);
+    let carried = workspace().join("agents/probe/page/lib/ship.js");
+    assert_eq!(fs::read(&out).unwrap(), fs::read(carried).unwrap(), "the probe's lib/ship.js is not what the command makes from ship.ts: run node clients/ts/tools/strip.mjs clients/ts/ship.ts agents/probe/page/lib/ship.js");
+}
+
+/// The probe page's guard on the name it is given (`agents/probe/page/probe.js`, which touches the
+/// page only inside the ways' functions, so Node can import it): each name that is not well formed,
+/// or names no way out, gives `start`, one `after` saying nothing was tried, and no `go`. The page's
+/// own table, `WAYS`, holds the thirty names, in its own order.
+#[test]
+fn the_probe_page_tries_nothing_for_a_name_that_is_not_well_formed() {
+    if !node_here() {
+        return;
+    }
+    // The page's own bytes, copied to a file whose name tells Node it is a module.
+    let dir = TempDir::new("probe-guard");
+    let probe_js = dir.0.join("probe.mjs");
+    fs::copy(workspace().join("agents/probe/page/probe.js"), &probe_js).unwrap();
+    let code = r#"
+const { pathToFileURL } = await import("node:url");
+const { probe, WAYS } = await import(pathToFileURL(process.env.PROBE_JS).href);
+// The thirty names, in the order the page's table lists them.
+const names = [
+  "location_href", "location_replace", "link_self", "link_blank", "meta_refresh", "window_open", "form", "rtc_stun", "rtc_peer", "preconnect",
+  "dns_prefetch", "preconnect_name", "prefetch", "preload", "modulepreload", "manifest", "speculation_prefetch", "speculation_prerender", "fetch", "image",
+  "send_beacon", "websocket", "event_source", "webtransport", "css_url", "css_import", "font", "nested_frame", "object", "link_ping",
+];
+const listed = Object.keys(WAYS);
+if (listed.length !== names.length || listed.some((name, at) => name !== names[at])) {
+  const differ = [...listed.filter((name, at) => name !== names[at]), ...names.filter((name, at) => name !== listed[at])];
+  console.error(`the page's table and the thirty names differ: ${JSON.stringify([...new Set(differ)])}`);
+  process.exit(1);
+}
+console.log("case the-thirty-names");
+const cases = [
+  ["four-parts", "fetch 1 2 3"],
+  ["six-parts", "fetch 1 2 3 abc extra"],
+  ["port-0", "fetch 0 2 3 abc"],
+  ["port-65536", "fetch 1 65536 3 abc"],
+  ["upper-case-tag", "fetch 1 2 3 aBc"],
+  ["tag-of-33", "fetch 1 2 3 " + "a".repeat(33)],
+  ["constructor", "constructor 1 2 3 abc"],
+];
+for (const [id, name] of cases) {
+  const told = [];
+  const went = [];
+  await probe(name, async (text) => { told.push(text); }, (text) => { went.push(text); });
+  const right = told.length === 2 && told[0] === `start ${name}` && told[1].startsWith(`after ${name}: `) && told[1].endsWith("so nothing was tried") && went.length === 0;
+  if (!right) {
+    console.error(`${id}: told ${JSON.stringify(told)}, went ${JSON.stringify(went)}`);
+    process.exit(1);
+  }
+  console.log(`case ${id}`);
+}
+"#;
+    let out = node(&[&os("--input-type=module"), &os("-e"), &os(code)], &[("PROBE_JS", probe_js.display().to_string())]);
+    if let Err(why) = completed(&out, &["the-thirty-names", "four-parts", "six-parts", "port-0", "port-65536", "upper-case-tag", "tag-of-33", "constructor"]) {
+        panic!("the probe page's guard: {why}");
+    }
+}
+
+/// The probe page's `not tried` words, from `probe.js` as it is, with a stand-in for WebRTC whose
+/// steps fail where each case says: a step before the one that names the address failing is
+/// `not tried: ...`; that step itself failing is what the page saw, never `not tried`; and no
+/// `WebTransport` is `not tried: this browser has no WebTransport`. Each returns without the long
+/// wait.
+#[test]
+fn the_probe_page_says_not_tried_only_before_the_step_that_names_the_address() {
+    if !node_here() {
+        return;
+    }
+    // The page's own bytes, copied to a file whose name tells Node it is a module.
+    let dir = TempDir::new("probe-not-tried");
+    let probe_js = dir.0.join("probe.mjs");
+    fs::copy(workspace().join("agents/probe/page/probe.js"), &probe_js).unwrap();
+    let code = r#"
+const { pathToFileURL } = await import("node:url");
+const { probe } = await import(pathToFileURL(process.env.PROBE_JS).href);
+let made = 0;
+let failing = null;
+class StandIn {
+  constructor() { this.n = made++; this.iceGatheringState = "new"; this.iceConnectionState = "new"; this.onicecandidate = null; }
+  createDataChannel() { return {}; }
+  async step(method) {
+    if (failing !== null && failing.which === this.n && failing.method === method) throw new Error(`${method} failed`);
+    return { type: "offer", sdp: "" };
+  }
+  createOffer() { return this.step("createOffer"); }
+  createAnswer() { return this.step("createAnswer"); }
+  setLocalDescription() { return this.step("setLocalDescription"); }
+  setRemoteDescription() { return this.step("setRemoteDescription"); }
+  addIceCandidate() { return this.step("addIceCandidate"); }
+}
+globalThis.RTCPeerConnection = StandIn;
+delete globalThis.WebTransport;
+const cases = [
+  ["stun-offer-fails", "rtc_stun", { which: 0, method: "createOffer" }, (saw) => saw.startsWith("not tried: ")],
+  ["peer-second-remote-fails", "rtc_peer", { which: 1, method: "setRemoteDescription" }, (saw) => saw.startsWith("not tried: ")],
+  ["stun-local-fails", "rtc_stun", { which: 0, method: "setLocalDescription" }, (saw) => saw.startsWith("the step that names the address failed: ") && !saw.includes("not tried")],
+  ["peer-candidate-fails", "rtc_peer", { which: 0, method: "addIceCandidate" }, (saw) => saw.startsWith("the step that names the address failed: ") && !saw.includes("not tried")],
+  ["no-webtransport", "webtransport", null, (saw) => saw === "not tried: this browser has no WebTransport"],
+];
+for (const [id, way, fails, right] of cases) {
+  made = 0;
+  failing = fails;
+  const name = `${way} 1 2 3 abc`;
+  const told = [];
+  const went = [];
+  const saw = await probe(name, async (text) => { told.push(text); }, (text) => { went.push(text); });
+  const ok = told.length === 2 && told[0] === `start ${name}` && told[1] === `after ${name}: ${saw}` && went.length === 1 && went[0] === `go ${name}` && right(saw);
+  if (!ok) {
+    console.error(`${id}: told ${JSON.stringify(told)}, went ${JSON.stringify(went)}`);
+    process.exit(1);
+  }
+  console.log(`case ${id}`);
+}
+"#;
+    let out = node(&[&os("--input-type=module"), &os("-e"), &os(code)], &[("PROBE_JS", probe_js.display().to_string())]);
+    if let Err(why) = completed(&out, &["stun-offer-fails", "peer-second-remote-fails", "stun-local-fails", "peer-candidate-fails", "no-webtransport"]) {
+        panic!("the probe page's not tried: {why}");
+    }
+}

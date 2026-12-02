@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["runtime", "urbit-id", "proto", "sdk", "sdk-build", "client-gen", "kernel", "agents/counter", "agents/tally", "agents/guestbook", "agents/kit"]
+members = ["runtime", "urbit-id", "proto", "sdk", "sdk-build", "client-gen", "kernel", "agents/counter", "agents/tally", "agents/guestbook", "agents/kit", "agents/probe"]
 # The kernel and agents only link for wasm32, so plain `cargo build` / `cargo test` cover the
 # runtime, the message types, the code generator, and the SDK, whose parts that call no host
 # function are tested on the machine doing the build.

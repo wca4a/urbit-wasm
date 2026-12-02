@@ -235,13 +235,14 @@ pub(crate) fn wasm(name: &str) -> Vec<u8> {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let status = Command::new(cargo)
             .current_dir(workspace())
-            .args(["build", "-p", "kernel", "-p", "counter", "-p", "tally", "-p", "guestbook", "-p", "kit", "--release"])
+            .args(["build", "-p", "kernel", "-p", "counter", "-p", "tally", "-p", "guestbook", "-p", "kit", "-p", "probe", "--release"])
             .args(["--target", "wasm32-unknown-unknown", "--target-dir", "target/wasm"])
             .status()
             .expect("run cargo");
         assert!(status.success(), "building the kernel and agents failed");
     });
-    fs::read(workspace().join(format!("target/wasm/wasm32-unknown-unknown/release/{name}.wasm"))).unwrap()
+    let path = workspace().join(format!("target/wasm/wasm32-unknown-unknown/release/{name}.wasm"));
+    fs::read(&path).unwrap_or_else(|why| panic!("the {name} module is not at {} ({why}): it is built with the kernel and the other agents for wasm32", path.display()))
 }
 
 struct TempDir(PathBuf);

@@ -810,11 +810,26 @@ fn app_links(shared: &Shared, ship: &str, suffix: &str, device: &Device, host: O
 /// restricted by CSP source matching (on a page served over plain HTTP that matching also lets
 /// through requests to the same host name over HTTPS); no script but its own files (and
 /// WebAssembly compiled from them); no worker; never in a frame; and the browser asked to block
-/// WebRTC. A browser that does not enforce that directive leaves WebRTC unrestricted, and the
-/// Chromium this was tried in did not enforce it: there a page could begin WebRTC connectivity
-/// checks, which can reach an address the page names. It cannot stop the page sending the
-/// browser itself to another address, as any link does.
+/// WebRTC. The policy alone leaves three ways out, all seen in Chrome 158 without
+/// `PAGE_ALLOWLIST`: the page can send the browser itself to another address (by script, link,
+/// refresh or a new window); it can use WebRTC, which can reach an address the page names, since
+/// no browser enforces `webrtc 'block'`; and it can have the browser connect to, or look up the
+/// name of, another host ahead of time (`preconnect`, `dns-prefetch`), which CSP does not cover.
+/// Every answer with this policy also carries `PAGE_ALLOWLIST`, which closes all three where the
+/// browser enforces it.
 pub const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
+
+/// Sent as `Connection-Allowlist` with every answer whose policy is `PAGE_POLICY`, and with no
+/// other: a browser that enforces it lets the page open connections of any kind to its own
+/// address only, so that it cannot send the browser to another address (by script, link, refresh
+/// or a new window), reach a STUN server or a peer address it names over WebRTC, or have the
+/// browser connect to or look up another host ahead of time. Chrome 158 enforced it in every case
+/// tried, with no special settings; Firefox and Safari were not tried, and by their own trackers
+/// do not have it. It is a draft standard (W3C, "Connection Allowlists"), and it does not
+/// address timing or other side channels. The answers with another policy get none: the door's
+/// and the log routes' (`APP_API_POLICY`) are not pages, and the refused code's page
+/// (`APP_WORDS_POLICY`) links back to the ship's own address and runs no script.
+pub const PAGE_ALLOWLIST: &str = "(response-origin)";
 
 /// What the door's and the log routes' answers carry at an app's address: the file routes' policy
 /// (nothing to run or show as a page), and never in a frame.
@@ -857,18 +872,25 @@ fn cookies_named(request: &Request, name: &str, every_field: bool) -> Vec<String
 
 /// Every answer at an app's address: the page's policy unless the answer has its own, never in a
 /// frame whatever its policy, a window of its own (`Cross-Origin-Opener-Policy`), and no address
-/// passed on when it is left.
+/// passed on when it is left; and, exactly once, the connection allowlist when its policy is the
+/// page's (`PAGE_ALLOWLIST`), whoever set that policy.
 fn with_page_headers(mut reply: Reply) -> Reply {
-    if !reply.headers.iter().any(|(name, _)| *name == "Content-Security-Policy") {
+    // Header names are compared without regard to case, as HTTP compares them.
+    let named = |name: &str, wanted: &str| name.eq_ignore_ascii_case(wanted);
+    if !reply.headers.iter().any(|(name, _)| named(name, "Content-Security-Policy")) {
         reply = reply.with("Content-Security-Policy", PAGE_POLICY);
     }
     // Whatever policy an answer carries, it is never put in a frame.
     for (name, value) in reply.headers.iter_mut() {
-        if *name == "Content-Security-Policy" && !value.contains("frame-ancestors") {
+        if named(name, "Content-Security-Policy") && !value.contains("frame-ancestors") {
             value.push_str("; frame-ancestors 'none'");
         }
     }
-    reply.headers.retain(|(name, _)| *name != "Referrer-Policy");
+    let paged = reply.headers.iter().any(|(name, value)| named(name, "Content-Security-Policy") && value == PAGE_POLICY);
+    reply.headers.retain(|(name, _)| !named(name, "Referrer-Policy") && !named(name, "Connection-Allowlist"));
+    if paged {
+        reply = reply.with("Connection-Allowlist", PAGE_ALLOWLIST);
+    }
     reply.with("Cross-Origin-Opener-Policy", "same-origin").with("Referrer-Policy", "no-referrer")
 }
 
@@ -2305,6 +2327,158 @@ mod tests {
             assert!(reply.headers.iter().any(|(name, value)| *name == "Cross-Origin-Opener-Policy" && value == "same-origin"));
             assert_eq!(reply.headers.iter().filter(|(name, _)| *name == "Referrer-Policy").map(|(_, value)| value.as_str()).collect::<Vec<_>>(), ["no-referrer"]);
         }
+    }
+
+    /// The `Connection-Allowlist` values a reply carries.
+    fn allowlists(reply: &Reply) -> Vec<&str> {
+        reply.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("Connection-Allowlist")).map(|(_, value)| value.as_str()).collect()
+    }
+
+    fn policies(reply: &Reply) -> Vec<&str> {
+        reply.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("Content-Security-Policy")).map(|(_, value)| value.as_str()).collect()
+    }
+
+    /// The allowlist goes with the page policy and nothing else, exactly once, whether the page
+    /// policy was set before (as `page_file` sets it) or added here, and whatever the reply held.
+    #[test]
+    fn the_allowlist_goes_with_the_page_policy_alone_and_once() {
+        let set = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", PAGE_POLICY));
+        let added = with_page_headers(Reply::text(200, "x"));
+        let doubled = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", PAGE_POLICY).with("Connection-Allowlist", "*"));
+        // Names in another case are the same names: the lower-case allowlist is taken away, and a
+        // lower-case page policy is looked for and found.
+        let lower = with_page_headers(Reply::text(200, "x").with("content-security-policy", PAGE_POLICY).with("connection-allowlist", "*"));
+        for reply in [&set, &added, &doubled, &lower] {
+            assert_eq!(policies(reply), [PAGE_POLICY]);
+            assert_eq!(allowlists(reply), [PAGE_ALLOWLIST]);
+        }
+        for policy in [APP_API_POLICY, APP_WORDS_POLICY, "default-src 'none'"] {
+            let other = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", policy).with("Connection-Allowlist", PAGE_ALLOWLIST));
+            assert!(allowlists(&other).is_empty(), "{policy}");
+            let lower = with_page_headers(Reply::text(200, "x").with("CONTENT-SECURITY-POLICY", policy).with("connection-ALLOWLIST", PAGE_ALLOWLIST));
+            assert!(allowlists(&lower).is_empty(), "{policy}");
+        }
+        assert_eq!(PAGE_ALLOWLIST, "(response-origin)");
+    }
+
+    /// A server's shared state, not listening, before a runtime holding `~zod` with the guestbook
+    /// as `book` (a page) and the counter as `counter` (none), pages under `.localhost`; and a
+    /// device's token and a session of `book`'s page.
+    fn paged(dir: &std::path::Path) -> (Shared, String, String, u64) {
+        use ship_proto::{Manifest, Provide};
+        let rt = Arc::new(Runtime::open(dir, crate::Config { durability: crate::Durability::Normal, ..crate::Config::default() }).unwrap());
+        let wasm = crate::net::router_tests::wasm;
+        let kernel = rt.add_module(&wasm("kernel")).unwrap();
+        let book = rt.add_module(&wasm("guestbook")).unwrap();
+        let counter = rt.add_module(&wasm("counter")).unwrap();
+        rt.create_ship("~zod", &kernel).unwrap();
+        let private = |interface: &str| Provide { interface: interface.into(), public: false, remote: false, asked: false };
+        rt.install("~zod", "book", &book, &Manifest { provides: vec![private("guestbook"), private("visits")], uses: vec![] }).unwrap();
+        rt.install("~zod", "counter", &counter, &Manifest { provides: vec![private("counter")], uses: vec![] }).unwrap();
+        let code = rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
+        let (token, device) = rt.sign_in_once("~zod", &code, "a browser").unwrap();
+        let codes = rt.page_codes("~zod", device.id, &["book".to_string()]).unwrap();
+        let session = rt.page_enter("~zod", "book", codes[0].as_deref().unwrap()).unwrap().unwrap();
+        let cfg = ServerConfig { ship_host_suffix: Some(".localhost".into()), ..ServerConfig::default() };
+        let shared = Shared {
+            runtime: rt,
+            cfg,
+            stop: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
+            downloading: AtomicUsize::new(0),
+            fetching: AtomicUsize::new(0),
+            open: Mutex::new(HashMap::new()),
+            next: AtomicUsize::new(0),
+        };
+        (shared, token, session, device.id)
+    }
+
+    /// Rules 1 and 2 of sealed pages, over every kind of reply `app_route` and `enter` give, and
+    /// a sample of the ship's own: at an app's address, a reply with the page policy carries the
+    /// allowlist exactly once and every other reply none; at a ship's own address none does; and
+    /// the refused code's page still links back to the ship and has none.
+    #[test]
+    fn every_reply_with_the_page_policy_carries_the_allowlist_and_no_other_does() {
+        /// A directory removed however the test ends.
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Gone(std::env::temp_dir().join(format!("urbit-wasm-{}-server-unit-allowlist", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (shared, token, session, device) = paged(&dir.0);
+        let send = |host: &str, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]| -> Reply {
+            let mut all = vec![("Host".to_string(), host.to_string())];
+            all.extend(headers.iter().map(|(name, value)| (name.to_string(), value.to_string())));
+            let mut request = Request { method: method.into(), url: url.into(), headers: all, body: body.to_vec() };
+            let (mut streamed, mut after) = (None, None);
+            respond_whole(&shared, &mut request, &mut streamed, &mut after)
+        };
+        let app = "book-0-zod.localhost:8080";
+        let cookie = format!("ship_page={session}");
+        let own = [("Cookie", cookie.as_str()), ("Sec-Fetch-Site", "same-origin"), ("Content-Type", "application/json")];
+        let form = [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "cross-site")];
+        let code = || shared.runtime.page_codes("~zod", device, &["book".to_string()]).unwrap()[0].clone().unwrap();
+        // Each reply with the status and the exact policy it must have.
+        let at_app: Vec<(&str, Reply, u16, &str)> = vec![
+            ("a page file", send(app, "GET", "/index.html", &[("Cookie", &cookie)], b""), 200, PAGE_POLICY),
+            ("the index for a route", send(app, "GET", "/a/route", &[("Cookie", &cookie)], b""), 200, PAGE_POLICY),
+            ("a file that is not there", send(app, "GET", "/missing.png", &[("Cookie", &cookie)], b""), 404, PAGE_POLICY),
+            ("a page with no session", send(app, "GET", "/", &[], b""), 303, PAGE_POLICY),
+            ("a page of an app with no page", send("counter-0-zod.localhost:8080", "GET", "/", &[("Cookie", &cookie)], b""), 303, PAGE_POLICY),
+            ("a page of an agent not installed", send("nothing-0-zod.localhost:8080", "GET", "/", &[], b""), 303, PAGE_POLICY),
+            ("a call with no session", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Content-Type", "application/json")], b"{}"), 401, PAGE_POLICY),
+            ("a token", send(app, "GET", "/", &[("Authorization", &format!("Bearer {token}"))], b""), 401, PAGE_POLICY),
+            ("a service worker", send(app, "GET", "/sw.js", &[("Cookie", &cookie), ("Service-Worker", "script")], b""), 403, PAGE_POLICY),
+            ("an address that is not text", send(app, "GET", "/%ff", &[("Cookie", &cookie)], b""), 400, PAGE_POLICY),
+            ("a method not taken", send(app, "GET", "/_ship/enter", &[], b""), 405, PAGE_POLICY),
+            ("no route under _ship", send(app, "GET", "/_ship/nothing", &[("Cookie", &cookie)], b""), 404, PAGE_POLICY),
+            ("a call from elsewhere", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Cookie", &cookie), ("Sec-Fetch-Site", "cross-site"), ("Content-Type", "application/json")], b"{}"), 403, PAGE_POLICY),
+            ("a call", send(app, "POST", "/_ship/api/guestbook/Lookup", &own, b"{}"), 200, APP_API_POLICY),
+            ("a call that fails", send(app, "POST", "/_ship/api/guestbook/Nothing", &own, b"{}"), 404, APP_API_POLICY),
+            ("a call that is not JSON", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")], b"{}"), 415, APP_API_POLICY),
+            ("a log's entries", send(app, "GET", "/_ship/api/guestbook/log/entries?after=0", &[("Cookie", &cookie)], b""), 200, APP_API_POLICY),
+            ("a log's checkpoint", send(app, "GET", "/_ship/api/guestbook/log/checkpoint", &[("Cookie", &cookie)], b""), 204, APP_API_POLICY),
+            ("a good code", send(app, "POST", "/_ship/enter", &form, format!("code={}", code()).as_bytes()), 200, PAGE_POLICY),
+            ("a code not good", send(app, "POST", "/_ship/enter", &form, b"code=0123"), 403, APP_WORDS_POLICY),
+            ("a code not in a form", send(app, "POST", "/_ship/enter", &[], format!("code={}", code()).as_bytes()), 403, APP_WORDS_POLICY),
+            ("leaving", send(app, "POST", "/_ship/leave", &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")], b""), 204, PAGE_POLICY),
+        ];
+        for (what, reply, status, policy) in &at_app {
+            let checkpoint = *what == "a log's checkpoint";
+            assert!(reply.status == *status || checkpoint && reply.status == 200, "{what}: {}", reply.status);
+            assert_eq!(policies(reply), [*policy], "{what}");
+            let expected: &[&str] = if *policy == PAGE_POLICY { &[PAGE_ALLOWLIST] } else { &[] };
+            assert_eq!(allowlists(reply), expected, "{what}");
+        }
+        // The refused code's page links back to the ship's own page, has no script, and no allowlist.
+        for (what, reply, ..) in at_app.iter().filter(|(what, ..)| what.starts_with("a code not")) {
+            assert_eq!(policies(reply), [APP_WORDS_POLICY], "{what}");
+            let words = String::from_utf8_lossy(&reply.body);
+            assert!(words.contains("<a href=\"http://zod.localhost:8080/\">Back to ~zod</a>") && !words.contains("<script"), "{what}");
+        }
+        // The ship's own address, and hosts that are no app's (a ship this server does not hold, a
+        // port that is not a number): never an allowlist.
+        let ship_cookie = format!("ship_token={token}");
+        let elsewhere = [
+            send("zod.localhost:8080", "GET", "/", &[("Cookie", &ship_cookie)], b""),
+            send("zod.localhost:8080", "GET", "/signin", &[], b""),
+            send("zod.localhost:8080", "GET", "/", &[], b""),
+            send("zod.localhost:8080", "GET", "/nothing/here", &[("Cookie", &ship_cookie)], b""),
+            send("zod.localhost:8080", "POST", "/agents/book/api/guestbook/Lookup", &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")], b"{}"),
+            send("zod.localhost:8080", "POST", "/pages/book/end", &[("Cookie", &ship_cookie), ("Sec-Fetch-Site", "same-origin")], b""),
+            send("127.0.0.1:8080", "GET", "/ships/zod/", &[("Cookie", &ship_cookie)], b""),
+            send("book-0-nec.localhost:8080", "GET", "/", &[], b""),
+            send("book-0-zod.localhost:x", "GET", "/", &[], b""),
+        ];
+        for reply in &elsewhere {
+            assert!(allowlists(reply).is_empty(), "{} at a ship's own address or no app's", reply.status);
+            assert_ne!(policies(reply), [PAGE_POLICY]);
+        }
+        drop(shared);
     }
 
     /// Once the time is up nothing more is sent, even to a client with room to take it.

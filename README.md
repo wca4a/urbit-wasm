@@ -161,7 +161,7 @@ other's addresses through lookup points, and there is no update mechanism yet.
 | `sdk-build/` | The code generator for agents that describe their interfaces, used from their build scripts |
 | `client-gen/` | The generator of TypeScript clients from an agent's description (`ship-client-gen`) |
 | `clients/ts/` | The TypeScript client's runtime half (`ship.ts`), the clients generated for the guestbook and the kit, an example script, and the tests' scripts and type checks |
-| `agents/` | Toy agents used by the tests and the walk-through: two untyped, and two typed |
+| `agents/` | Toy agents used by the tests and the walk-through: two untyped (counter and tally) and three typed (guestbook, kit, and probe, which only tests install) |
 
 ## Run
 
@@ -460,6 +460,7 @@ source rather than something the tests prove.
 | `runtime/tests/lookup.rs` | Integration tests of finding ships through lookup points |
 | `runtime/tests/serve.rs` | Tests of the `serve` program, run as a process of its own |
 | `runtime/tests/pages.rs` | Integration tests of apps' pages: the section's checks at install, apps' addresses, opening a page, and every rule of the walls, over HTTP |
+| `runtime/tests/browser.rs` | The real-browser test of apps' pages: the probe's page in headless Chrome beside a control page, run only with `SHIP_REQUIRE_CHROME=1` |
 | `runtime/src/page_tests.rs` | Tests of a ship's file of schema 13 brought up to 14, and of what an import takes of pages, inside the crate |
 | `runtime/tests/api.rs` | Integration tests of described interfaces: the guestbook and the kit through the runtime and across two ships, the install check, the JSON the generated code reads and writes, and the JSON door |
 | `runtime/src/api_tests.rs` | Tests of the cache's order and what it keeps, an agent whose description was never checked, a module replaced between a call's lookup and its run, and the door's statuses for faults, inside the crate |
@@ -495,6 +496,7 @@ source rather than something the tests prove.
 | `agents/counter`, `agents/tally` | Toy agents. `counter` keeps counters, publishes a log, and answers questions with its read handler; `tally` reads and sends to `counter`, follows logs, takes receipts, asks questions of other ships and takes their answers |
 | `agents/guestbook` | A typed agent: its interfaces are in `api/guestbook.proto`, and its handlers, calls, logs and JSON are generated from it (see Describing an agent's interface); its own web page is in `page/` (see An app's page) |
 | `agents/kit` | A typed agent for the tests, made of the awkward cases the generated code must compile for |
+| `agents/probe` | A typed agent for the real-browser test: its page tries one way out of the page at a time and notes what it saw through the agent (see An app's page) |
 
 The workspace's default members are `runtime`, `urbit-id`, `proto`, `sdk`,
 `sdk-build` and `client-gen`, so a plain `cargo build` or `cargo test` covers
@@ -1988,7 +1990,7 @@ The runtime half needs `fetch`, `URL`, `TextEncoder`, `TextDecoder`,
   mangle the text around it.
 
 `clients/ts/generated/guestbook.ts` and `kit.ts` are the generator's output for
-the two typed agents, checked in, and held to a fresh run by a test.
+the guestbook and the kit, checked in, and held to a fresh run by a test.
 `clients/ts/examples/guestbook.ts` signs in, signs the book, reads the signature
 back, and is refused (`no-name`), caught by its code. After signing in, the
 example attempts to sign out in a finally block, including when a guestbook call
@@ -5487,19 +5489,22 @@ ship: `<agent>-0-<ship><suffix>`, so `book-0-zod.example.net` for the agent
 `book` on `zod` with the suffix `.example.net`. A browser treats that as an
 origin apart from the ship's own (`zod.example.net`) and from every other
 app's, so the browser itself keeps the pages apart: one page cannot read
-another's data or use another's session. The owner opens a page from the
-ship's own page by pressing a button there, and the app's address is given a
-session of its own, good for that one agent. The page policy restricts
-scripts, styles, images, fonts, frames, fetches and forms by CSP source
-matching, disables workers, and asks the browser to block WebRTC. A browser
-that does not enforce that directive leaves WebRTC unrestricted, and the
-Chromium this was tried in did not enforce it: there a page could begin WebRTC
-connectivity checks, which can reach an address the page names. On a page
-served over plain HTTP, source matching also permits requests to the same host
-name over HTTPS. It cannot stop a page from sending the browser itself to
-another address, as any link does, and such a move can carry information in
-the address. Sealing that needs pages to run in a locked frame with no network
-of their own, which is not built. A page is the owner's hands inside one app:
+another's data or use another's session. The owner opens a page from the ship's
+own page by pressing a button there, and the app's address is given a session
+of its own, good for that one agent. The page policy restricts scripts, styles,
+images, fonts, frames, fetches and forms by CSP source matching, disables
+workers, and asks the browser to block WebRTC. On a page served over plain
+HTTP, source matching also permits requests to the same host name over HTTPS. A
+policy alone does not keep everything a page says going through the ship, so
+with every page the ship also sends `Connection-Allowlist: (response-origin)`.
+A browser that enforces it lets the page open connections of any kind to its
+own address only: it cannot send the browser to another address (by script,
+link, refresh or a new window), reach a STUN server or a peer address it names
+over WebRTC, or have the browser connect to or look up another host ahead of
+time. Chrome 158 enforced it in every case tried, with no special settings, and
+Brave 158 did for WebRTC. Firefox and Safari were not tried, and by their own
+trackers do not have it. A browser that does not enforce it leaves three ways
+out (see The app's address, below). A page is the owner's hands inside one app:
 the calls it makes run as the owner's (the agent sees `Source.owner`), toward
 that agent only, and it reaches other ships and other agents only through its
 own agent, under the kernel's rules.
@@ -5679,18 +5684,20 @@ call's authority check one transaction with its dispatch is not built: a
 request already being served when its session ends may complete, as a device's
 may.
 
-Every answer there carries `X-Content-Type-Options: nosniff`, `Cache-Control:
-no-store`, `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy:
-no-referrer` and a policy with `frame-ancestors 'none'`: the page policy,
-unless it is one of the door's or the log routes' answers (`sandbox;
-default-src 'none'; frame-ancestors 'none'`) or the server's own page refusing
-a code. A request refused before routing for a reason found after its `Host`
-is known to be an app's (a body sent in a way the server does not read, two
-lengths, and the like) is given those headers too. Refusals the server makes
-because a request's head itself breaks its limits (too many fields, too long)
-are made before the host is examined and carry the server's own fixed words
-and no page headers. The ship's own routes keep their headers exactly. The page
-policy:
+Every answer there carries `X-Content-Type-Options: nosniff`,
+`Cache-Control: no-store`, `Cross-Origin-Opener-Policy: same-origin`,
+`Referrer-Policy: no-referrer` and a policy with `frame-ancestors 'none'`: the
+page policy, unless it is one of the door's or the log routes' answers
+(`sandbox; default-src 'none'; frame-ancestors 'none'`) or the server's own
+page refusing a code. An answer with the page policy also carries
+`Connection-Allowlist: (response-origin)`, exactly once; an answer with any
+other policy there carries none, and nothing at the ship's own address does. A
+request refused before routing for a reason found after its `Host` is known to
+be an app's (a body sent in a way the server does not read, two lengths, and
+the like) is given those headers too. Refusals the server makes because a
+request's head itself breaks its limits (too many fields, too long) are made
+before the host is examined and carry the server's own fixed words and no page
+headers. The ship's own routes keep their headers exactly. The page policy:
 
 ```text
 default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'
@@ -5698,15 +5705,49 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsa
 
 The page policy restricts scripts, styles, images, fonts, frames, fetches and
 forms by CSP source matching, disables workers, and asks the browser to block
-WebRTC. A browser that does not enforce that directive leaves WebRTC
-unrestricted, and the Chromium this was tried in did not enforce it: there a
-page could begin WebRTC connectivity checks, which can reach an address the
-page names. On a page served over plain HTTP, source matching also permits
-requests to the same host name over HTTPS. It cannot stop a page from sending
-the browser itself to another address, as any link does, and such a move can
-carry information in the address. Sealing that needs pages to run in a locked
-frame with no network of their own, which is not built. No app's file is ever
-served at the ship's own origin, by host or by path.
+WebRTC. On a page served over plain HTTP, source matching also permits
+requests to the same host name over HTTPS. No app's file is ever served at the
+ship's own origin, by host or by path.
+
+The policy is not enough to keep a page to its own address, because some ways
+out are not covered by CSP at all. So with every page the ship also sends
+`Connection-Allowlist: (response-origin)` (a W3C draft, "Connection
+Allowlists"). A browser that enforces it lets the page open connections of any
+kind to its own address only: it cannot send the browser to another address
+(by script, link, refresh or a new window), reach a STUN server or a peer
+address it names over WebRTC, or have the browser connect to or look up another
+host ahead of time. Chrome 158 enforced it in
+every case tried, with no special settings, and Brave 158 did for WebRTC.
+Firefox and Safari were not tried, and by their own trackers do not have it.
+
+A browser that does not enforce it leaves three ways out: the page can send
+the browser itself to another address; it can use WebRTC, which can reach an
+address the page names; and it can have the browser connect to, or look up the
+name of, another host ahead of time (`preconnect`, `dns-prefetch`), which CSP
+does not cover. All three were seen in Chrome 158 with the header taken away.
+The third was true of app pages from the start and was not said until now.
+Such a move or lookup can carry information in the address or the name. Also
+seen with the header taken away: a form sent to another address, and a frame
+of one, each refused by the policy, still had Chrome open a TCP connection to
+that address, with no request on it.
+
+The header is a draft standard. It does not address timing or other side
+channels. A page cannot link to anywhere but its own address where it is
+enforced, the ship's own page included: use the browser's own back or the
+ship's tab.
+
+`runtime/tests/browser.rs` holds this in a real browser, when asked for
+(`SHIP_REQUIRE_CHROME=1`): a test agent, `probe` (`agents/probe`), has a page
+that tries one way out at a time (each move, WebRTC by both routes, the
+connections and lookups ahead of time, fetches, images, beacons, WebSocket,
+EventSource, WebTransport, frames, objects, style sheets, fonts, prefetch,
+preload, modulepreload, a manifest and speculation rules). The probe reports
+through its own agent. A control page with no policy runs the same script, and
+the test records which tries reach its HTTP, UDP or TCP listeners and which of
+the tries' names Chrome's own log shows it looking up. The controls for
+`location.href`, both link targets, a refresh, `window.open`, a form, both
+WebRTC routes, a preconnect to an address, and both name lookups must each
+show, or the test fails.
 
 A page gets no worker of any kind in this step: `worker-src 'none'` is the
 browser's check, and the 403 for a `Service-Worker` header is the server's.
@@ -7656,7 +7697,86 @@ them:
   after, a read that cannot pass shown and not tried again, an empty book shown
   once a read works after one that failed, a number past 2^53 shown as written,
   leaving); and the page's
-  two files of the client held to a fresh run of the command that makes them.
+  two files of the client held to a fresh run of the command that makes them,
+  and the probe's copy of `lib/ship.js` too.
+- The connection allowlist: on every kind of answer the app's routes and
+  `enter` give that has the page policy, exactly once, and on none with another
+  policy (the door's, the logs', the refused code's page, which still links
+  back to the ship) or at the ship's own address, inside the crate; and over
+  HTTP on the page's files, the page a good code arrives at and the probe's
+  files. The probe agent: its page whole in its module, a note held to 512
+  bytes (counted in bytes) with the last 64 kept, a name held to 64 bytes, its
+  owner answered at the ship's address and from its page, and another agent on
+  the ship, let read its interface, refused with the probe's own `owner-only`
+  fault, and what an earlier module under its name left stored, out of bounds,
+  held to those bounds when the probe loads it (both inside the crate). Under
+  Node, the probe page's guard on the name it is given: a name that is not well
+  formed, or names no way out, tries nothing and sends no `go`.
+- In a real browser (`runtime/tests/browser.rs`, only with
+  `SHIP_REQUIRE_CHROME=1`; otherwise it says in one line that it was skipped
+  and passes): the probe's page opened with a page code as a browser opens it,
+  noting `open` through its own agent, then each way out tried from the probe's
+  page and from the control page, one headless Chrome at a time. Each Chrome
+  that runs a page gets a fresh profile. Every Chrome the test starts, the one
+  asked only for its version included, is given the same temporary directory,
+  crash-report directory and (for Linux) data directory, all inside the test's
+  own directory and removed with it. The tries run against an HTTP listener
+  (reached as another `.localhost` name, on one port at both 127.0.0.1 and ::1
+  where the machine has ::1), a UDP port and a TCP port on 127.0.0.1, and host
+  names under `example.com` made for that one try. Each page notes `start`,
+  then `go` just before it tries the way out (sent so that it outlives the
+  page), then `after` if it is still there; a note counts as first seen when
+  the answer that held it came back. A way out counts as closed only when the
+  control did the very thing that way out is meant to do (a request for that
+  try's own address with the expected method, the upgrade request with
+  `Upgrade: websocket`, a STUN binding request, a datagram, a TCP connection,
+  or a resolver event in Chrome's log for that try's own host name), in time,
+  by a window with two sides: a request counts by when its head had been read,
+  a datagram or connection by when it arrived; for a move that takes the page
+  away, no earlier than 5 seconds before and no later than 5 seconds after the
+  test first saw the control's `go` note; for every other way out, no earlier
+  than 5 seconds before its `go` and no later than half a second after the test
+  first saw its `after` note. The app's page must have sent its `go` note, and,
+  for a way out that leaves it in place, an `after` note saying its attempt had
+  finished and had got as far as trying it. For a way out whose control's
+  arrival has a stamp, the app's page is watched from its `go` for at least the
+  control's time to show and 2 seconds more. Every move in the same window is
+  watched for 10 seconds from its `go`, and every other way out for 2 seconds
+  after its `after`. The two name lookups have no stamp and no window: each
+  browser's log covers its whole life. Everything that arrives until Chrome has
+  stopped counts against the app's page. Chrome's network log, asked for only
+  in the two lookups, must be there, parse as JSON to its end and be no larger
+  than 512 MiB. Each connection or datagram is written down, stamped, when its
+  listener takes it; an HTTP connection past 64 at once is closed unread, and
+  still counts; before the verdict, once Chrome has stopped, the test waits, up
+  to ten seconds from when it has sent the marks, for the HTTP connections it
+  is reading to finish and for each listener to say it has written down
+  everything that reached it (the test sends each listener a mark of its own,
+  which the listener meets only after everything that came before it). If they
+  do not settle, the run stops there: the try in hand keeps its trouble and
+  every way out not yet tried fails as not tried. Anything at all from the
+  app's page, under any name, by either address and at any listener, or any
+  mention of a try's names or a resolver event for its host in its log, fails
+  the test. The controls for `location.href`, both link targets, a refresh,
+  `window.open`, a form, both WebRTC routes, a preconnect to an address, and
+  both name lookups must each show, or the test fails. For the others, a
+  control that did not show gives "not shown either way" only when both tries
+  otherwise finished and nothing came from the app's page. A wait that runs
+  out, or a Chrome that ends by itself or cannot be told to be running, is a
+  failure of its own. The verdict is drawn by plain functions, tested with
+  made-up records in every run. When it is asked for, the test starts a real
+  Chrome many times to run pages, each time in a fresh profile, and Chrome then
+  makes requests of its own to its maker (updates to its own components), which
+  the test neither uses nor stops. On macOS a start of Chrome also rewrites two
+  things of Chrome's own outside the test's directory, as any start of Chrome
+  there does, and the test neither redirects nor removes them: Google's RLZ
+  store (`~/Library/Application Support/Google/RLZ/RlzStore.plist`) and the
+  graphics shader cache macOS keeps for Chrome's helper (in the user's cache
+  folder, under `com.google.Chrome.helper`). Seen on one Mac with Chrome 158.
+  The real-browser test has not been run on Linux. The places it looks for
+  Chrome there are a convenience; what Chrome or its launcher writes there has
+  not been measured, beyond giving the launcher a data directory of the test's
+  own.
 
 The load test (`runtime/src/bin/loadtest.rs`) takes `--ships` (500),
 `--active` (50), `--events` (20,000), `--threads` (8), `--max-awake` (64),
@@ -7676,26 +7796,55 @@ These are stated in the source.
 - Apps' pages need a host suffix, and names under it (`*.example.net`)
   reaching the server; a ship named by its path has none. One machine can try
   them with `.localhost`, whose names reach this machine in most browsers.
-- The page policy restricts scripts, styles, images, fonts, frames, fetches
-  and forms by CSP source matching, disables workers, and asks the browser to
-  block WebRTC. A browser that does not enforce that directive leaves WebRTC
-  unrestricted, and the Chromium this was tried in did not enforce it: there a
-  page could begin WebRTC connectivity checks, which can reach an address the
-  page names. On a page served over plain HTTP, source matching also permits
-  requests to the same host name over HTTPS. It cannot stop a page from
-  sending the browser itself to another address, as any link does, and such a
-  move can carry information in the address. Sealing that needs pages to run
-  in a locked frame with no network of their own, which is not built.
-- Treat WebRTC as not restricted. The policy asks the browser to block it, but
-  a browser that does not enforce that directive leaves WebRTC unrestricted,
-  and the Chromium this was tried in did not enforce it: there a page could
-  begin WebRTC connectivity checks, which can reach an address the page names.
+- The page policy restricts scripts, styles, images, fonts, frames, fetches and
+  forms by CSP source matching, disables workers, and asks the browser to block
+  WebRTC. On a page served over plain HTTP, source matching also permits
+  requests to the same host name over HTTPS. With every page the ship also
+  sends `Connection-Allowlist: (response-origin)`. A browser that enforces it
+  lets the page open connections of any kind to its own address only: it cannot
+  send the browser to another address (by script, link, refresh or a new
+  window), reach a STUN server or a peer address it names over WebRTC, or have
+  the browser connect to or look up another host ahead of time. Chrome 158
+  enforced it in every case tried, with no special settings, and Brave 158 did
+  for WebRTC. Firefox and Safari were not tried, and by their own trackers do
+  not have it.
+- A browser that does not enforce it leaves three ways out: the page can send
+  the browser itself to another address; it can use WebRTC, which can reach an
+  address the page names; and it can have the browser connect to, or look up
+  the name of, another host ahead of time (`preconnect`, `dns-prefetch`), which
+  CSP does not cover. All three were seen in Chrome 158 with the header taken
+  away. The third was true of app pages from the start and was not said until
+  now. The ship cannot tell which kind of browser it is talking to.
+- The header is a draft standard: its form may change, and a later Chrome may
+  stop honouring this one, which the real-browser test, run only when asked
+  for, is there to notice. It does not address timing or other side channels,
+  what the user does with the browser's own controls, or another program on the
+  device that the page hands an address to (`mailto:` and the like, which the
+  browser asks about). A page cannot link to anywhere but its own address where
+  it is enforced, the ship's own page included: use the browser's own back or
+  the ship's tab. The full set of cases was tried only in headless Chrome 158
+  on one Mac, over plain HTTP on `.localhost`. When it is asked for, the test
+  starts a real Chrome many times to run pages, each time in a fresh profile,
+  and Chrome then makes requests of its own to its maker (updates to its own
+  components), which the test neither uses nor stops. Each Chrome that runs a
+  page gets a fresh profile. Every Chrome the test starts, the one asked only
+  for its version included, is given the same temporary directory, crash-report
+  directory and (for Linux) data directory, all inside the test's own directory
+  and removed with it. On macOS a start of Chrome also rewrites two things of
+  Chrome's own outside the test's directory, as any start of Chrome there does,
+  and the test neither redirects nor removes them: Google's RLZ store
+  (`~/Library/Application Support/Google/RLZ/RlzStore.plist`) and the graphics
+  shader cache macOS keeps for Chrome's helper (in the user's cache folder,
+  under `com.google.Chrome.helper`). Seen on one Mac with Chrome 158. The
+  real-browser test has not been run on Linux. The places it looks for Chrome
+  there are a convenience; what Chrome or its launcher writes there has not
+  been measured, beyond giving the launcher a data directory of the test's own.
 - On a shared registrable domain such as `example.net`, sibling apps can crowd
   out plain cookies. This includes a pre-upgrade ship cookie until the browser
   signs in again. Host-prefixed cookies prevent same-name shadowing of new
   sessions. The server's overall request-header size limit still applies. No
   app's page can learn or plant a working token.
-- Opening an app's address with no session sends the browser to the ship's own
+- A GET for an app's page with no session is answered 303 to the ship's own
   page. A typed or bookmarked address can return a signed-in browser to the
   ship. For a link, the initiating site matters, and a cross-site redirect can
   lead to sign-in.
