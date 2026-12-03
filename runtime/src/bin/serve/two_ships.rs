@@ -64,8 +64,8 @@ const HOST_SUFFIX: &str = ".localhost";
 /// walk-through checks it rather than trusting it.
 const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
 
-/// The connection allowlist sent with every answer under the page policy, written out here apart
-/// from the server's in the same way.
+/// The usual connection allowlist of answers at an app's address, other than the check page and the
+/// refused page, written out here apart from the server's in the same way.
 const PAGE_ALLOWLIST: &str = "(response-origin)";
 
 /// A second guestbook on the first ship, with the same page, to try the walls between two apps.
@@ -1458,8 +1458,9 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
     println!("  The guestbook's log was read as JSON, which the guestbook itself wrote, and a question in");
     println!("  JSON went to the guestbook on {SECOND} and was answered; a command sent that way did not run.");
     println!("  The guestbook's own page, served by {FIRST} at the guestbook's own address, was opened from");
-    println!("  {FIRST}'s own page with a one-time code, signed the book and read its log; its session was");
-    println!("  refused everywhere but there, and the ship's own sign-in was refused there.");
+    println!("  {FIRST}'s own page with a one-time code and the ship's check page, signed the book and read");
+    println!("  its log; its session was refused everywhere but there, and the ship's own sign-in was refused");
+    println!("  there.");
     println!("What it does not show: these are three programs on one machine, talking over this");
     println!("machine's own loopback address. It does not show two machines, a real home router,");
     println!("the relay carrying anything (nothing on one machine needs it), or real Urbit ID. Nor a");
@@ -1482,8 +1483,10 @@ fn walk(options: &Options, step: &mut usize, lock: &mut Option<fs::File>, held: 
     println!("  http://{}{HOST_SUFFIX}:{port}/", bare(FIRST));
     println!("sign in there with {FIRST}'s access code, and press Open beside \"book\" under Apps. The page");
     println!("opens at http://book-0-{}{HOST_SUFFIX}:{port}/. Names under {HOST_SUFFIX} reach this machine in most", bare(FIRST));
-    println!("browsers. A short page saying \"Opening book\" comes first and goes on to the guestbook's page by");
-    println!("itself (press \"Open the page\" if it does not). The guestbook's page shows the book live; sign it,");
+    println!("browsers. A short page of the ship's own saying \"Opening book\" comes first and checks whether the");
+    println!("browser holds the page to its own address: where it does, as recent Chrome does, it goes on to the");
+    println!("guestbook's page by itself (press \"Open the page\" if it does not); where it does not, it says so");
+    println!("and offers \"Open anyway\". The guestbook's page shows the book live; sign it,");
     println!("or sign with no name to see the guestbook's refusal. The page of \"{SECOND_BOOK}\" is there too, to try");
     println!("the walls between two apps from the browser's console. Opening an app's address with no session");
     println!("sends the browser back to {FIRST}'s own page, which may ask it to sign in again.");
@@ -1727,16 +1730,65 @@ fn page_open(browser: &Browser, device_token: &str, earlier: &str) -> Done<Strin
     println!("    Content-Security-Policy: {}", header(&headers, "content-security-policy"));
     println!("  The browser presses Open beside \"book\": POST /_ship/enter at http://{}/.", browser.app("book"));
     let (status, headers, body) = browser.send(&browser.app("book"), "POST", "/_ship/enter", &FORM_FROM_SHIP, format!("code={code}").as_bytes())?;
+    // First the ship's check page: its policy and its allowlist exactly, and no cookie yet.
+    let check = String::from_utf8_lossy(&body).into_owned();
+    let check_policy = format!(
+        "default-src 'none'; script-src {book}/_ship/check/in/check.js; connect-src 'self'; frame-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    );
+    let ship_origin = format!("http://{own}");
+    let check_allowlist = format!("(\"{book}/_ship/check/in/*\" \"{ship_origin}/\")");
+    let allowlists: Vec<&str> = headers.iter().filter(|(key, _)| key == "connection-allowlist").map(|(_, value)| value.as_str()).collect();
+    let pass_field = "<input type=\"hidden\" name=\"pass\" value=\"";
+    let pass = check.find(pass_field).and_then(|at| check.get(at + pass_field.len()..at + pass_field.len() + 32)).unwrap_or_default().to_string();
+    if status != 200 || !check.contains("<script type=\"module\" src=\"/_ship/check/in/check.js\"></script>") || pass.len() != 32 {
+        return failed(format!("the guestbook's address answered the code with {status}, not the ship's check page: {}", check.replace(&pass, "(the pass)").trim()));
+    }
+    if header(&headers, "content-security-policy") != check_policy {
+        return failed(format!("the check page has the policy \"{}\", not \"{check_policy}\"", header(&headers, "content-security-policy")));
+    }
+    if allowlists != [check_allowlist.as_str()] {
+        return failed(format!("the check page carries the connection allowlist {allowlists:?}, not \"{check_allowlist}\" once"));
+    }
+    if headers.iter().any(|(key, _)| key == "set-cookie") {
+        return failed("the check page set a cookie, where the page opens only once the pass is sent on");
+    }
+    println!("  Answered {status} with the ship's own check page at the guestbook's address, which holds a");
+    println!("  one-time pass and sets no cookie. In a browser its script, the ship's own, fetches and frames");
+    println!("  an address the allowlist below names and one it does not, both at the guestbook's address, and");
+    println!("  sends the pass on by itself only when the named ones answer and the other ones are refused;");
+    println!("  otherwise the page stays, says so, and offers \"Open anyway\". Its headers (checked, as printed):");
+    println!("    Content-Security-Policy: {}", header(&headers, "content-security-policy"));
+    println!("    Connection-Allowlist: {}", header(&headers, "connection-allowlist"));
+    println!("  This program runs no script, so it presses \"Open anyway\": POST /_ship/check/in/open, sealed=0.");
+    println!("  It says it came from the guestbook's own address (Sec-Fetch-Site: same-origin), as a browser would.");
+    // What a browser sends with the check page's form: the page says `no-referrer`, so `Origin` is
+    // `null`, and `Sec-Fetch-Site` says it is the app's own.
+    let from_check = [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Dest", "document"), ("Origin", "null"), ("Content-Type", "application/x-www-form-urlencoded")];
+    let (status, headers, body) = browser.send(&browser.app("book"), "POST", "/_ship/check/in/open", &from_check, format!("pass={pass}&sealed=0").as_bytes())?;
     let set = header(&headers, "set-cookie").to_string();
     let token = set.strip_prefix("ship_page=").and_then(|rest| rest.split(';').next()).unwrap_or_default().to_string();
     let arrival = String::from_utf8_lossy(&body).into_owned();
     if status != 200 || token.len() != 64 || !arrival.contains("http-equiv=\"refresh\" content=\"0; url=/\"") {
-        return failed(format!("the guestbook's address answered the code with {status}: {}", arrival.trim()));
+        return failed(format!("the guestbook's address answered the pass with {status}: {}", arrival.trim()));
     }
     println!("  Answered {status} with a short page at the guestbook's own address, which goes on to the page by");
     println!("  itself, and a session of its own for that address alone. The browser sends the session with the");
     println!("  request that page makes, since it comes from the app's own address:");
     println!("    Set-Cookie: {}", set.replace(&token, "(the session's token)"));
+    // The same code again is refused: the refused page links back to the ship's own page, the one
+    // address its allowlist names.
+    let (status, headers, body) = browser.send(&browser.app("book"), "POST", "/_ship/enter", &FORM_FROM_SHIP, format!("code={code}").as_bytes())?;
+    let refused_allowlist = format!("(\"{ship_origin}/\")");
+    let allowlists: Vec<&str> = headers.iter().filter(|(key, _)| key == "connection-allowlist").map(|(_, value)| value.as_str()).collect();
+    if status != 403 || !String::from_utf8_lossy(&body).contains(&format!("<a href=\"{ship_origin}/\">Back to ~{}</a>", browser.ship)) {
+        return failed(format!("the same code sent again was answered {status}, not the refused page linking back to {FIRST}"));
+    }
+    if allowlists != [refused_allowlist.as_str()] {
+        return failed(format!("the refused page carries the connection allowlist {allowlists:?}, not \"{refused_allowlist}\" once"));
+    }
+    println!("  The same code sent again is refused ({status}), with a link back to {FIRST}'s own page, the one");
+    println!("  address the refused page's allowlist names (checked, as printed):");
+    println!("    Connection-Allowlist: {}", header(&headers, "connection-allowlist"));
     let session = format!("ship_page={token}");
     let (status, headers, body) = browser.send(&browser.app("book"), "GET", "/", &[("Cookie", &session)], b"")?;
     if status != 200 || !String::from_utf8_lossy(&body).contains("<title>Guestbook</title>") {
@@ -1753,8 +1805,8 @@ fn page_open(browser: &Browser, device_token: &str, earlier: &str) -> Done<Strin
     println!("    Content-Security-Policy: {}", header(&headers, "content-security-policy"));
     println!("    Connection-Allowlist: {}", header(&headers, "connection-allowlist"));
     println!("  The page policy restricts scripts, styles, images, fonts, frames, fetches and forms by CSP");
-    println!("  source matching, and the page cannot be put in a frame. With every page the ship also sends");
-    println!("  the connection allowlist above: a browser that enforces it lets the page open connections only");
+    println!("  source matching, and the page cannot be put in a frame. Every page the app supplies carries the");
+    println!("  connection allowlist shown above: a browser that enforces it lets the page open connections only");
     println!("  to its own address, so that it cannot send the browser to another address, reach a STUN server");
     println!("  or a peer address it names over WebRTC, or have the browser connect to or look up another host");
     println!("  ahead of time. Chrome 158 enforced it in every case tried; Firefox and Safari were not tried. A");

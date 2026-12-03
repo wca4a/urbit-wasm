@@ -5,6 +5,16 @@
 //! way out is shown to work in this browser, with these listeners, before its absence from the
 //! app's page counts for anything.
 //!
+//! Every start of the app's page goes through the ship's check page, whose script must find that
+//! Chrome holds a page to its allowlist and send the page on by itself, with no click: so every
+//! start also shows the page opening after the check. Two more tests reach a ship of their own
+//! through a forwarder of the test's own, which records every request. In one the forwarder passes
+//! every answer on as it came, and the server refuses where the check is not passed: the check page
+//! must ask for the named addresses alone, say `sealed`, and only then open the page. In the other
+//! the forwarder takes `Connection-Allowlist` off every answer, as something in between might: the
+//! `out` addresses must arrive, the last step must say `unsealed`, and nothing may open the page in
+//! the 3 seconds after that step's whole answer was passed on.
+//!
 //! The test's own listeners would see anything arrive: an HTTP listener reached as
 //! `elsewhere.localhost` (which also serves the control page, as `control.localhost`), on the same
 //! port at both loopback addresses, 127.0.0.1 and ::1 (where the machine has ::1), since Chrome
@@ -89,7 +99,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use runtime::server::{Server, ServerConfig};
+use runtime::server::{Server, ServerConfig, Unsealed};
 use runtime::{Config, Durability, Manifest, Provide, Runtime};
 
 fn workspace() -> PathBuf {
@@ -1001,19 +1011,20 @@ fn serve_http(listener: TcpListener, by: &'static str, board: &Shared, stop: &At
 }
 
 /// Write `bytes` unless the reader's life is over: each write starts only with time left, and is
-/// given at most what is left, never more than 2 seconds.
-fn write_within(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) {
+/// given at most what is left, never more than 2 seconds. Whether all of them were written.
+fn write_within(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) -> bool {
     let mut sent = 0;
     while sent < bytes.len() {
         let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));
         if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
-            return;
+            return false;
         }
         match stream.write(&bytes[sent..]) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return false,
             Ok(wrote) => sent += wrote,
         }
     }
+    true
 }
 
 /// Read into `raw` until `done` says so, the connection ends, or the reader's life is over.
@@ -1135,8 +1146,16 @@ struct Ship {
 }
 
 impl Ship {
-    fn start() -> Ship {
-        let dir = TempDir::new("ship");
+    /// A ship in a directory of its own, named by `label`, whose server warns where the check is not
+    /// passed (the default).
+    fn start(label: &str) -> Ship {
+        Ship::start_with(label, Unsealed::Warn)
+    }
+
+    /// A ship in a directory of its own, named by `label`, whose server does `unsealed` where the
+    /// check is not passed.
+    fn start_with(label: &str, unsealed: Unsealed) -> Ship {
+        let dir = TempDir::new(label);
         let rt = Arc::new(Runtime::open(&dir.0, Config { durability: Durability::Normal, ..Config::default() }).unwrap());
         let kernel = rt.add_module(&wasm("kernel")).unwrap();
         let probe = rt.add_module(&wasm("probe")).unwrap();
@@ -1145,7 +1164,7 @@ impl Ship {
         rt.install("~zod", "probe", &probe, &manifest).unwrap();
         let code = rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
         let (token, device) = rt.sign_in_once("~zod", &code, "the browser test").unwrap();
-        let server = Server::start(rt.clone(), ServerConfig { ship_host_suffix: Some(".localhost".into()), ..ServerConfig::default() }).unwrap();
+        let server = Server::start(rt.clone(), ServerConfig { ship_host_suffix: Some(".localhost".into()), unsealed_pages: unsealed, ..ServerConfig::default() }).unwrap();
         Ship { rt, server, token, device: device.id, _dir: dir }
     }
 
@@ -1531,8 +1550,9 @@ fn an_apps_page_reaches_nothing_but_its_own_address_in_chrome() {
         loud("skipped: the real-browser test of app pages runs only with SHIP_REQUIRE_CHROME=1");
         return;
     }
+    let _one = one_chrome();
     let chrome = chrome().expect("SHIP_REQUIRE_CHROME=1 says the real-browser test must run, and no Chrome was found: set SHIP_CHROME to it");
-    let ship = Ship::start();
+    let ship = Ship::start("ship");
     // The control runs the same probe.js, from the files the ship itself serves.
     let files = ship.rt.page("~zod", "probe").unwrap().expect("the probe has a page");
     let probe_js = files.get("probe.js").expect("the probe's page has probe.js").1.to_vec();
@@ -1561,7 +1581,9 @@ fn an_apps_page_reaches_nothing_but_its_own_address_in_chrome() {
     ));
 
     // One page code per start, sent to the app's own address by a form in a local file for the
-    // user alone.
+    // user alone. The ship answers it with its check page, whose script must pass in Chrome and send
+    // the page on by itself, with no click, for the probe's page to note anything: so every start
+    // below also shows that the check passes in Chrome.
     let forms = AtomicUsize::new(0);
     let enter = || -> String {
         let code = ship.rt.page_codes("~zod", ship.device, &["probe".to_string()]).unwrap().remove(0).expect("a code made");
@@ -1682,6 +1704,686 @@ fn an_apps_page_reaches_nothing_but_its_own_address_in_chrome() {
     if let Err(failures) = run_result(&verdicts) {
         panic!("in Chrome, something reached elsewhere from the app's page, or a try did not show what it must:\n{failures}");
     }
+}
+
+/// The tests here that start Chrome, one at a time, so that only one Chrome ever runs.
+fn one_chrome() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// The forwarder: the browser reaches the ship through it, and every answer reaches the browser
+// either as it came or without its `Connection-Allowlist`, as through something in between that
+// takes the header away. It is the test's own scaffolding. Its two peers are the Chrome the test
+// started and the server the test started, on loopback: Chrome sends its requests whole, with a
+// `Content-Length` where there is a body, and the server answers each with a `Content-Length`.
+// What would need either of them to behave otherwise, or the system to refuse a thread or a socket,
+// is not built for. It is built to these rules:
+//
+// 1. A fixed crew: `FORWARDER_CREW` workers, started with it, take connections from a queue that
+//    holds at most `FORWARDER_CREW`. No thread is made, and no handle kept, per connection. A
+//    connection that finds the queue full is closed and noted as a breach.
+// 2. At most `FORWARDER_REQUESTS` requests are remembered; one more is a breach.
+// 3. A breach fails the case at once, with its own words, wherever the case is waiting.
+// 4. Limits (`Limits`): everything on one connection ends within its `life` from its acceptance,
+//    the making of the connection to the ship included; a request's head and body, and an
+//    answer's head and body, are each held to a size. They are values of the forwarder, so a test
+//    can set its own.
+// 5. Whole or not (`read_whole`): a message is whole only if it names no `Transfer-Encoding`, its
+//    head ends within the head's limit, and exactly as many body bytes as its `Content-Length` says
+//    were read, within the body's limit. Anything else is not whole, is never recorded as
+//    delivered, and nothing of it is passed on. A request is remembered, and stamped, as soon as
+//    its head has been read whole (`read_request`), so a request seen whose body never comes is
+//    still seen; it is passed on only if its body proves whole, and its stamp is kept.
+// 6. Delivered means written whole to the browser after being read whole from the ship.
+// 7. Stopping (`Forwarder::stop`) sets the flag, wakes the acceptors, closes the queue, and joins
+//    every worker before it returns, on the ordinary path and on unwinding alike (`Drop`). Each
+//    worker ends within its connection's limit, so the joins end, and each join that has returned
+//    is counted (`joined`). On the ordinary path, stopping that took longer than its limit (a
+//    value, `Limits::stop`) fails the case, after the joins. A worker that panics is caught, noted
+//    as a breach, and goes on; no thread is left behind.
+
+/// What the forwarder saw of one request: its method, its target and its host, as they came; when
+/// its head had been read whole; whether its body proved whole; the status and the first bytes of
+/// the body of the answer it passed back; and when that whole answer had been written to the
+/// browser, or that it was not.
+#[derive(Clone, Debug, PartialEq)]
+struct Forwarded {
+    method: String,
+    target: String,
+    host: String,
+    arrived: Instant,
+    whole: bool,
+    answer: Option<(u16, Vec<u8>)>,
+    delivered: Option<Instant>,
+    undelivered: bool,
+}
+
+/// How many workers the forwarder has, and how many connections may wait for one.
+const FORWARDER_CREW: usize = 16;
+/// The most requests the forwarder remembers.
+const FORWARDER_REQUESTS: usize = 256;
+
+/// The forwarder's limits (rule 4).
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    life: Duration,
+    /// How long an ordinary stop may take before the case fails.
+    stop: Duration,
+    request_head: usize,
+    request_body: usize,
+    answer_head: usize,
+    answer_body: usize,
+}
+
+const LIMITS: Limits = Limits { life: READER_LIFE, stop: Duration::from_secs(10), request_head: 64 << 10, request_body: 1 << 20, answer_head: 64 << 10, answer_body: 16 << 20 };
+
+/// A message read whole: its head (without the blank line after it) and its body.
+#[derive(Debug, PartialEq)]
+struct Whole {
+    head: Vec<u8>,
+    body: Vec<u8>,
+}
+
+/// A reader of a message's bytes: a read into the buffer it is given, as `Read::read`.
+type Reader<'a> = &'a mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>;
+
+/// The head of a message, read by `read`, ending (with its blank line) within `head_limit` bytes:
+/// never more than that is read while its end is looked for. The head without the blank line, and
+/// whatever came after it in the same reads. `Err` with why not: it ended early, a read failed, or
+/// its head did not end within its limit.
+fn read_head(read: Reader, head_limit: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(at) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            let rest = raw.split_off(at + 4);
+            raw.truncate(at);
+            return Ok((raw, rest));
+        }
+        let room = head_limit.saturating_sub(raw.len()).min(chunk.len());
+        if room == 0 {
+            return Err(format!("its head did not end within {head_limit} bytes"));
+        }
+        match read(&mut chunk[..room]) {
+            Ok(0) => return Err("it ended before its head did".into()),
+            Ok(got) => raw.extend_from_slice(&chunk[..got]),
+            Err(why) => return Err(format!("a read failed ({why})")),
+        }
+    }
+}
+
+/// The body of a message whose `head` has been read, with `rest` what came after it in the same
+/// reads: first, a message that names a `Transfer-Encoding` is not whole (before any length is
+/// trusted); then exactly as many bytes as its one `Content-Length` says, which must be at most
+/// `body_limit`, and no more. A message with no `Content-Length` has no body, unless
+/// `needs_length` (an answer), when it is not whole. `Err` with why not.
+fn read_body(read: Reader, head: &[u8], rest: Vec<u8>, body_limit: usize, needs_length: bool) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(head).map_err(|_| "its head is not text".to_string())?;
+    let fields: Vec<(&str, &str)> = text.split("\r\n").skip(1).filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim(), value.trim())).collect();
+    if fields.iter().any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")) {
+        return Err("it names a Transfer-Encoding".into());
+    }
+    let lengths: Vec<&str> = fields.iter().filter(|(name, _)| name.eq_ignore_ascii_case("content-length")).map(|(_, value)| *value).collect();
+    let length = match lengths.as_slice() {
+        [] if needs_length => return Err("it says no length".into()),
+        [] => 0,
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one.parse::<usize>().map_err(|_| "its length is too large".to_string())?,
+        [_] => return Err("its length is not a number".into()),
+        _ => return Err("its length is given more than once".into()),
+    };
+    if length > body_limit {
+        return Err(format!("its body of {length} bytes is over {body_limit}"));
+    }
+    let mut body = rest;
+    if body.len() > length {
+        return Err("more came than its length".into());
+    }
+    let mut chunk = [0u8; 4096];
+    while body.len() < length {
+        let want = (length - body.len()).min(chunk.len());
+        match read(&mut chunk[..want]) {
+            Ok(0) => return Err(format!("it ended after {} of its {length} bytes", body.len())),
+            Ok(got) => body.extend_from_slice(&chunk[..got]),
+            Err(why) => return Err(format!("a read failed ({why})")),
+        }
+    }
+    Ok(body)
+}
+
+/// Read one message whole by `read` (rule 5): its head (`read_head`), then its body (`read_body`).
+fn read_whole(read: Reader, head_limit: usize, body_limit: usize, needs_length: bool) -> Result<Whole, String> {
+    let (head, rest) = read_head(read, head_limit)?;
+    let body = read_body(read, &head, rest, body_limit, needs_length)?;
+    Ok(Whole { head, body })
+}
+
+/// A request whose head was read whole: its head, when that was (by `clock`), and its body, or
+/// why it is not whole.
+struct Request {
+    head: Vec<u8>,
+    arrived: Instant,
+    body: Result<Vec<u8>, String>,
+}
+
+/// Read a request by `read`: its head whole, then `on_head` told of it and of when it was whole
+/// (by `clock`), then its body. The stamp is the head's, kept whatever becomes of the body. `Err`
+/// only when its head was not whole, and then nothing is told.
+fn read_request(read: Reader, limits: &Limits, clock: &mut dyn FnMut() -> Instant, on_head: &mut dyn FnMut(&[u8], Instant)) -> Result<Request, String> {
+    let (head, rest) = read_head(read, limits.request_head)?;
+    let arrived = clock();
+    on_head(&head, arrived);
+    let body = read_body(read, &head, rest, limits.request_body, false);
+    Ok(Request { head, arrived, body })
+}
+
+/// A reader for a connection, no read starting after `deadline` nor waiting past it.
+fn reader_by(stream: &mut TcpStream, deadline: Instant) -> impl FnMut(&mut [u8]) -> std::io::Result<usize> + '_ {
+    move |buf| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        stream.read(buf)
+    }
+}
+
+/// What the forwarder's crew writes on: what was seen, and the first breach.
+#[derive(Default)]
+struct Forwarding {
+    seen: Vec<Forwarded>,
+    breach: Option<String>,
+}
+
+impl Forwarding {
+    fn breach(&mut self, why: String) {
+        self.breach.get_or_insert(why);
+    }
+}
+
+/// One answer to hold back before it is passed to the browser: the request's target, and for how long.
+type Hold = Option<(&'static str, Duration)>;
+
+/// A forwarder on one port at 127.0.0.1 and ::1 (where the machine has ::1), as the test's other
+/// listeners, built to the rules above: each request it takes is passed on to the ship's server with
+/// its head as it came (the same `Host`), and the answer passed back, with only its
+/// `Connection-Allowlist` lines taken out when `strip` is set, and held back first when `hold` names
+/// its request. It records what `Forwarded` holds of every request.
+struct Forwarder {
+    port: u16,
+    v6: Result<(), String>,
+    board: Arc<Mutex<Forwarding>>,
+    stop: Arc<AtomicBool>,
+    queue: Option<mpsc::SyncSender<(TcpStream, Instant)>>,
+    acceptors: Vec<std::thread::JoinHandle<()>>,
+    crew: Vec<std::thread::JoinHandle<()>>,
+    /// The crew's threads still alive, for the tests of stopping.
+    alive: Arc<AtomicUsize>,
+    /// The workers whose `join` has returned while stopping.
+    joined: Arc<AtomicUsize>,
+    /// How long an ordinary stop may take (`Limits::stop`).
+    stop_limit: Duration,
+    stopped: bool,
+}
+
+/// One less alive when a worker's thread ends, however it ends.
+struct Alive(Arc<AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Forwarder {
+    fn start(ship: u16, strip: bool, hold: Hold, limits: Limits) -> Forwarder {
+        let (v4, v6, why) = bind_http();
+        let (queue, waiting) = mpsc::sync_channel::<(TcpStream, Instant)>(FORWARDER_CREW);
+        let waiting = Arc::new(Mutex::new(waiting));
+        let mut forwarder = Forwarder {
+            port: v4.local_addr().unwrap().port(),
+            v6: why,
+            board: Arc::new(Mutex::new(Forwarding::default())),
+            stop: Arc::new(AtomicBool::new(false)),
+            queue: Some(queue.clone()),
+            acceptors: Vec::new(),
+            crew: Vec::new(),
+            alive: Arc::new(AtomicUsize::new(0)),
+            joined: Arc::new(AtomicUsize::new(0)),
+            stop_limit: limits.stop,
+            stopped: false,
+        };
+        for _ in 0..FORWARDER_CREW {
+            let (waiting, board, alive) = (waiting.clone(), forwarder.board.clone(), forwarder.alive.clone());
+            alive.fetch_add(1, Ordering::SeqCst);
+            forwarder.crew.push(std::thread::spawn(move || {
+                let _alive = Alive(alive);
+                loop {
+                    let next = waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
+                    let Ok((stream, accepted)) = next else { return };
+                    let deadline = accepted + limits.life;
+                    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| forward(stream, ship, strip, hold, &limits, &board, deadline)));
+                    if handled.is_err() {
+                        board.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).breach("a forwarder worker panicked".into());
+                    }
+                }
+            }));
+        }
+        for listener in [Some(v4), v6].into_iter().flatten() {
+            let (stop, board, queue) = (forwarder.stop.clone(), forwarder.board.clone(), queue.clone());
+            forwarder.acceptors.push(std::thread::spawn(move || loop {
+                let taken = listener.accept();
+                let accepted = Instant::now();
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok((stream, _)) = taken else { continue };
+                match queue.try_send((stream, accepted)) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => board.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).breach(format!("a connection found the forwarder's queue of {FORWARDER_CREW} full")),
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }));
+        }
+        drop(queue);
+        forwarder
+    }
+
+    fn seen(&self) -> Vec<Forwarded> {
+        self.board.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).seen.clone()
+    }
+
+    /// The first breach of the rules, if there has been one.
+    fn breach(&self) -> Option<String> {
+        self.board.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).breach.clone()
+    }
+
+    /// Stop (rule 7), and then what was seen, or why the case fails: a breach, or stopping that took
+    /// more than its limit.
+    fn finish(mut self) -> Result<Vec<Forwarded>, String> {
+        let took = self.stop();
+        if let Some(why) = self.breach() {
+            return Err(why);
+        }
+        if took > self.stop_limit {
+            return Err(format!("stopping the forwarder took {:.1} s, more than {:.1} s", took.as_secs_f64(), self.stop_limit.as_secs_f64()));
+        }
+        Ok(self.seen())
+    }
+
+    /// Set the flag, wake the acceptors and join them (they hold the queue's other ends), close the
+    /// queue, and join every worker, counting each join that has returned. How long it took. Done
+    /// once.
+    fn stop(&mut self) -> Duration {
+        let began = Instant::now();
+        if self.stopped {
+            return Duration::ZERO;
+        }
+        self.stopped = true;
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        if self.v6.is_ok() {
+            let _ = TcpStream::connect((Ipv6Addr::LOCALHOST, self.port));
+        }
+        for acceptor in self.acceptors.drain(..) {
+            let _ = acceptor.join();
+        }
+        self.queue = None;
+        for worker in self.crew.drain(..) {
+            let _ = worker.join();
+            self.joined.fetch_add(1, Ordering::SeqCst);
+        }
+        began.elapsed()
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// An answer's head with every `Connection-Allowlist` line taken out, and nothing else changed.
+fn without_allowlist(head: &str) -> String {
+    head.split("\r\n").filter(|line| !line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("connection-allowlist"))).collect::<Vec<_>>().join("\r\n")
+}
+
+/// One connection through the forwarder, within `deadline` (its acceptance and its `life`): the
+/// request's head read whole and recorded at once with its stamp; its body read; the request, if
+/// it is whole, sent on to the ship's server as it came, over a connection made within the same
+/// deadline; and the server's answer read whole and then written whole to the browser (held back first when `hold` names the request, and without its allowlist when `strip`
+/// is set). A request whose head is not whole is neither recorded nor passed on; one whose body is
+/// not whole is recorded, and not passed on; an answer not read whole is passed on not at all, and
+/// recorded as not delivered.
+fn forward(mut stream: TcpStream, ship: u16, strip: bool, hold: Hold, limits: &Limits, board: &Mutex<Forwarding>, deadline: Instant) {
+    let mut place = None;
+    let request = {
+        let mut read = reader_by(&mut stream, deadline);
+        read_request(&mut read, limits, &mut Instant::now, &mut |head, arrived| {
+            let head = String::from_utf8_lossy(head).into_owned();
+            let mut lines = head.split("\r\n");
+            let mut first = lines.next().unwrap_or_default().split(' ');
+            let (method, target) = (first.next().unwrap_or_default().to_string(), first.next().unwrap_or_default().to_string());
+            let host = lines.filter_map(|line| line.split_once(':')).find(|(name, _)| name.trim().eq_ignore_ascii_case("host")).map(|(_, value)| value.trim().to_string()).unwrap_or_default();
+            let mut written = board.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if written.seen.len() >= FORWARDER_REQUESTS {
+                written.breach(format!("the forwarder was sent more than {FORWARDER_REQUESTS} requests"));
+                return;
+            }
+            written.seen.push(Forwarded { method, target, host, arrived, whole: false, answer: None, delivered: None, undelivered: false });
+            place = Some(written.seen.len() - 1);
+        })
+    };
+    let (Ok(request), Some(place)) = (request, place) else { return };
+    // `delivered`: when the whole answer had been written to the browser, stamped before the board is
+    // locked; `None` for an answer not delivered.
+    let note = |answer: Option<(u16, Vec<u8>)>, delivered: Option<Instant>| {
+        let mut written = board.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        written.seen[place].answer = answer;
+        match delivered {
+            Some(at) => written.seen[place].delivered = Some(at),
+            None => written.seen[place].undelivered = true,
+        }
+    };
+    let target = {
+        let mut written = board.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        written.seen[place].whole = request.body.is_ok();
+        written.seen[place].target.clone()
+    };
+    let Ok(body) = request.body else { return note(None, None) };
+    // The connection to the ship within the connection's one deadline.
+    let left = deadline.saturating_duration_since(Instant::now());
+    let onward = if left.is_zero() { Err(std::io::ErrorKind::TimedOut.into()) } else { TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, ship)), left) };
+    let Ok(mut onward) = onward else { return note(None, None) };
+    let sent = [request.head.as_slice(), b"\r\n\r\n", body.as_slice()].concat();
+    if !write_within(&mut onward, &sent, deadline) {
+        return note(None, None);
+    }
+    let answer = {
+        let mut read = reader_by(&mut onward, deadline);
+        read_whole(&mut read, limits.answer_head, limits.answer_body, true)
+    };
+    let Ok(answer) = answer else { return note(None, None) };
+    let head = String::from_utf8_lossy(&answer.head).into_owned();
+    let status = head.split(' ').nth(1).and_then(|status| status.parse().ok()).unwrap_or(0);
+    let kept = (status, answer.body.iter().take(64).copied().collect::<Vec<u8>>());
+    if let Some((held, how_long)) = hold {
+        if target == held {
+            std::thread::sleep(how_long.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+    let head = if strip { without_allowlist(&head) } else { head };
+    let whole = write_within(&mut stream, &[head.as_bytes(), b"\r\n\r\n", answer.body.as_slice()].concat(), deadline);
+    let written = Instant::now();
+    note(Some(kept), whole.then_some(written));
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+/// How long the case with the header kept holds back the answer to the check page's last step.
+const HELD: Duration = Duration::from_millis(1500);
+
+/// How long, once the whole answer to the check page's last step has been passed to the browser,
+/// the browser is watched for the page to open by itself anyway.
+const AFTER_VERDICT_WATCH: Duration = Duration::from_secs(3);
+
+/// A form in a local file for the user alone, in `dir`, that sends `code` to `app`'s `/_ship/enter`
+/// by itself: its `file://` address.
+fn entry_file(dir: &Path, name: &str, app: &str, code: &str) -> String {
+    let file = dir.join(format!("enter-{name}.html"));
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>Entering</title><form id=\"enter\" method=\"post\" action=\"{app}/_ship/enter\">\
+         <input type=\"hidden\" name=\"code\" value=\"{code}\"></form><script>document.getElementById(\"enter\").submit();</script>"
+    );
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).unwrap().write_all(html.as_bytes()).unwrap();
+    file_address(&file)
+}
+
+/// One forwarded case: a ship of its own (named by `label`, doing `unsealed` where the check is
+/// not passed), a forwarder in front of it (taking the allowlist off its answers when `strip` is
+/// set, holding back the answer `hold` names), and one Chrome sent to the probe's address through
+/// the forwarder with a code, watched until `done` says so of what the forwarder saw and the ship,
+/// until a breach of the forwarder's rules (which fails the case at once, with its words), or until
+/// `START_LIMIT`. Chrome is then stopped, and the forwarder finished; what it saw, and the ship.
+fn forwarded_case(label: &str, unsealed: Unsealed, strip: bool, hold: Hold, done: &dyn Fn(&[Forwarded], &Ship) -> Result<bool, String>) -> (Vec<Forwarded>, Ship) {
+    let chrome = chrome().expect("SHIP_REQUIRE_CHROME=1 says the real-browser test must run, and no Chrome was found: set SHIP_CHROME to it");
+    let ship = Ship::start_with(&format!("ship-{label}"), unsealed);
+    let forwarder = Forwarder::start(ship.port(), strip, hold, LIMITS);
+    let dir = TempDir::new(&format!("chrome-{label}"));
+    for name in CHROME_DIRS {
+        fs::DirBuilder::new().mode(0o700).create(dir.0.join(name)).unwrap();
+    }
+    // The app's address, through the forwarder: the ship sees the forwarder's port in `Host`, and
+    // builds its origins from it, so they agree with what the browser asked for.
+    let app = format!("http://probe-0-zod.localhost:{}", forwarder.port);
+    let addresses = match &forwarder.v6 {
+        Ok(()) => "at 127.0.0.1 and ::1".to_string(),
+        Err(why) => format!("at 127.0.0.1 alone: {why}"),
+    };
+    let how = if strip { "that takes Connection-Allowlist off every answer" } else { "that passes every answer on as it came" };
+    loud(&format!("Real-browser test of the check page ({label}) in {}, at {app} through a forwarder {addresses} {how}; the ship {}", chrome_version(&chrome, &dir.0), if unsealed == Unsealed::Refuse { "refuses where the check is not passed" } else { "warns where the check is not passed" }));
+    let code = ship.rt.page_codes("~zod", ship.device, &["probe".to_string()]).unwrap().remove(0).expect("a code made");
+    let browser = Browser::start(&chrome, &dir.0, 0, &entry_file(&dir.0, label, &app, &code), false);
+    let started = Instant::now();
+    let trouble = loop {
+        if let Some(why) = forwarder.breach() {
+            break Some(format!("{label}: {why}"));
+        }
+        match done(&forwarder.seen(), &ship) {
+            Ok(true) => break None,
+            Err(why) => break Some(why),
+            // One last look for a breach noted since, which is then the case's failure.
+            Ok(false) if started.elapsed() >= START_LIMIT => match forwarder.breach() {
+                Some(why) => break Some(format!("{label}: {why}")),
+                None => break Some(format!("{label}: timed out waiting for the case to be over")),
+            },
+            Ok(false) => {}
+        }
+        match browser.group.ended() {
+            Ok(false) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(true) => break Some("Chrome ended before the case was over".into()),
+            Err(why) => break Some(format!("could not tell whether Chrome was still running ({why})")),
+        }
+    };
+    let _ = browser.stop();
+    // The forwarder's connections are given up and its threads joined before the last look.
+    let finished = forwarder.finish();
+    if let Ok(seen) = &finished {
+        loud(&format!("through the forwarder ({label}): {}", seen.iter().map(|request| format!("{} {} at {}", request.method, request.target, request.host)).collect::<Vec<_>>().join("; ")));
+    }
+    if let Some(why) = trouble {
+        panic!("{why}");
+    }
+    match finished {
+        Ok(seen) => (seen, ship),
+        Err(why) => panic!("{label}: {why}"),
+    }
+}
+
+/// Where the first request with this method and target is among those seen.
+fn first_place(seen: &[Forwarded], method: &str, target: &str) -> Option<usize> {
+    seen.iter().position(|request| request.method == method && request.target == target)
+}
+
+#[test]
+fn a_browser_that_does_not_hold_the_page_to_its_list_is_told_so_and_nothing_opens() {
+    if !required() {
+        loud("skipped: the real-browser test of the check page through a forwarder runs only with SHIP_REQUIRE_CHROME=1");
+        return;
+    }
+    let _one = one_chrome();
+    let last = |seen: &[Forwarded]| seen.iter().position(|request| request.target.starts_with("/_ship/check/in/fetch?v="));
+    // Watched until the whole answer to the check page's last step has been passed to the browser,
+    // and then for 3 seconds more.
+    let done = |seen: &[Forwarded], _: &Ship| -> Result<bool, String> {
+        let Some(at) = last(seen) else { return Ok(false) };
+        let request = &seen[at];
+        if request.undelivered {
+            return Err(format!("the answer to {} was not passed on whole", request.target));
+        }
+        Ok(request.delivered.is_some_and(|delivered| delivered.elapsed() >= AFTER_VERDICT_WATCH))
+    };
+    let (seen, ship) = forwarded_case("forwarded", Unsealed::Warn, true, None, &done);
+    assert!(first_place(&seen, "POST", "/_ship/enter").is_some(), "the check page was never asked for");
+    let out_fetch = first_place(&seen, "GET", "/_ship/check/out/fetch").expect("out/fetch did not arrive");
+    let out_frame = first_place(&seen, "GET", "/_ship/check/out/frame").expect("out/frame did not arrive");
+    let at = first_place(&seen, "GET", "/_ship/check/in/fetch?v=unsealed").expect("in/fetch?v=unsealed did not arrive");
+    assert!(out_fetch < at && out_frame < at, "the last step came before the out ones");
+    assert_eq!(seen[at].answer, Some((200, b"in".to_vec())), "the last step's answer as passed on");
+    assert!(seen[at].delivered.is_some(), "the last step's answer was not passed on whole");
+    assert_eq!(last(&seen).map(|_| seen.iter().filter(|request| request.target.starts_with("/_ship/check/in/fetch?v=")).count()), Some(1), "the last step came more than once");
+    assert!(!seen.iter().any(|request| request.target.starts_with("/_ship/check/in/open")), "the page was sent on to open");
+    assert!(ship.rt.page_sessions("~zod").unwrap().iter().all(|(agent, _, _)| agent != "probe"), "the ship holds a session for the probe");
+    loud("forwarded: without its allowlist, out/fetch and out/frame arrived, the check page's last step said unsealed, and in the 3 s after its whole answer was passed on, nothing was sent on to open the page");
+}
+
+#[test]
+fn a_browser_that_holds_the_page_to_its_list_passes_the_whole_check_before_it_opens() {
+    if !required() {
+        loud("skipped: the real-browser test of the check page passed through a forwarder runs only with SHIP_REQUIRE_CHROME=1");
+        return;
+    }
+    let _one = one_chrome();
+    // Under Refuse, a form sent with its first value (`sealed=0`) opens nothing: only a script that
+    // passed the check can open the page here. Watched until `open` has been answered whole and the
+    // ship holds a session for the probe.
+    let done = |seen: &[Forwarded], ship: &Ship| -> Result<bool, String> {
+        let Some(at) = first_place(seen, "POST", "/_ship/check/in/open") else { return Ok(false) };
+        if seen[at].undelivered {
+            return Err("the answer to open was not passed on whole".into());
+        }
+        Ok(seen[at].delivered.is_some() && ship.rt.page_sessions("~zod").unwrap().iter().any(|(agent, _, _)| agent == "probe"))
+    };
+    // The answer to the last step is held back for 1.5 seconds: `open` must come only after it was
+    // delivered, so the script waited for it.
+    let (seen, ship) = forwarded_case("passed", Unsealed::Refuse, false, Some(("/_ship/check/in/fetch?v=sealed", HELD)), &done);
+    if let Err(why) = judge_passed(&seen) {
+        panic!("passed: {why}");
+    }
+    assert!(ship.rt.page_sessions("~zod").unwrap().iter().any(|(agent, _, _)| agent == "probe"), "the ship holds no session for the probe");
+    loud("passed: with its allowlist, the check page fetched and framed only the named addresses, said sealed, waited for the last step's answer (held back 1.5 s), and only then was sent on to open the page, under Refuse");
+}
+
+/// The case with the header kept, judged from what the forwarder recorded, by the heads' own stamps,
+/// never by the order of the list: `enter`, the script, `in/fetch` and `in/frame` arrived in that
+/// order (each by its earliest head), and then exactly one fetch carrying a verdict, `?v=sealed`,
+/// whose answer (200, `in`) was held back at least `HELD` and then delivered whole; neither `out`
+/// address arrived; and exactly one head for `open` was seen, whose stamp is after that delivery and
+/// which was answered 200.
+fn judge_passed(seen: &[Forwarded]) -> Result<(), String> {
+    let mut before: Option<(&str, Instant)> = None;
+    for (method, target) in [("POST", "/_ship/enter"), ("GET", "/_ship/check/in/check.js"), ("GET", "/_ship/check/in/fetch"), ("GET", "/_ship/check/in/frame")] {
+        let first = seen.iter().filter(|request| request.method == method && request.target == target).map(|request| request.arrived).min().ok_or(format!("{method} {target} did not arrive"))?;
+        if let Some((earlier, at)) = before {
+            if first <= at {
+                return Err(format!("{method} {target} came before {earlier}"));
+            }
+        }
+        before = Some((target, first));
+    }
+    let verdicts: Vec<&Forwarded> = seen.iter().filter(|request| request.target.starts_with("/_ship/check/in/fetch?v=")).collect();
+    let [last] = verdicts.as_slice() else { return Err(format!("{} fetches carried a verdict, not one", verdicts.len())) };
+    if (last.method.as_str(), last.target.as_str()) != ("GET", "/_ship/check/in/fetch?v=sealed") {
+        return Err(format!("the last step was {} {}, not GET /_ship/check/in/fetch?v=sealed", last.method, last.target));
+    }
+    if before.is_some_and(|(_, at)| last.arrived <= at) {
+        return Err("the last step came before the steps it reports on".into());
+    }
+    if last.answer != Some((200, b"in".to_vec())) {
+        return Err(format!("the last step's answer as passed on was {:?}", last.answer));
+    }
+    let delivered = last.delivered.ok_or("the last step's answer was not passed on whole")?;
+    if delivered.saturating_duration_since(last.arrived) < HELD {
+        return Err("the last step's answer was not held back".into());
+    }
+    for target in ["/_ship/check/out/fetch", "/_ship/check/out/frame"] {
+        if seen.iter().any(|request| request.target.starts_with(target)) {
+            return Err(format!("{target} arrived"));
+        }
+    }
+    // A `POST` whose path, a query aside, is exactly `open`'s.
+    let opens: Vec<&Forwarded> = seen.iter().filter(|request| request.method == "POST" && request.target.split('?').next() == Some("/_ship/check/in/open")).collect();
+    let [open] = opens.as_slice() else { return Err(format!("{} heads for open were seen, not one", opens.len())) };
+    if open.arrived <= delivered {
+        return Err("open came before the last step's answer was delivered".into());
+    }
+    if open.answer.as_ref().map(|(status, _)| *status) != Some(200) {
+        return Err("open was not answered 200".into());
+    }
+    Ok(())
+}
+
+/// A record of the forwarder's, made up: a request with this head's stamp, and its answer, delivered
+/// whole at `delivered` if given.
+fn made_up(method: &str, target: &str, arrived: Instant, answer: Option<(u16, &[u8])>, delivered: Option<Instant>) -> Forwarded {
+    Forwarded {
+        method: method.into(),
+        target: target.into(),
+        host: "probe-0-zod.localhost:9".into(),
+        arrived,
+        whole: true,
+        answer: answer.map(|(status, body)| (status, body.to_vec())),
+        delivered,
+        undelivered: delivered.is_none(),
+    }
+}
+
+#[test]
+fn the_case_with_the_header_kept_holds_every_open_seen_to_the_order() {
+    let base = Instant::now();
+    let at = |millis: u64| base + Duration::from_millis(millis);
+    let steps = |late_open: Option<u64>, early_open: Option<u64>| {
+        let mut seen = vec![
+            made_up("POST", "/_ship/enter", at(0), Some((200, b"")), Some(at(1))),
+            made_up("GET", "/_ship/check/in/check.js", at(10), Some((200, b"")), Some(at(11))),
+            made_up("GET", "/_ship/check/in/fetch", at(20), Some((200, b"in")), Some(at(21))),
+            made_up("GET", "/_ship/check/in/frame", at(30), Some((200, b"")), Some(at(31))),
+            made_up("GET", "/_ship/check/in/fetch?v=sealed", at(40), Some((200, b"in")), Some(at(1600))),
+        ];
+        // The late `open` first in the list, the early one after it, a head whose body never came.
+        seen.extend(late_open.map(|millis| made_up("POST", "/_ship/check/in/open", at(millis), Some((200, b"")), Some(at(millis + 1)))));
+        seen.extend(early_open.map(|millis| Forwarded { whole: false, ..made_up("POST", "/_ship/check/in/open", at(millis), None, None) }));
+        seen
+    };
+    // One `open`, after the held answer was delivered: it passes.
+    assert_eq!(judge_passed(&steps(Some(1700), None)), Ok(()));
+    // A late `open` first in the list and an early one second, not whole: it fails, so a judgment that
+    // passed over requests that are not whole would fail here.
+    assert!(judge_passed(&steps(Some(1700), Some(500))).is_err());
+    // Two heads for `open`, both after the delivery, the first answered 200 and the second refused:
+    // it fails. Exactly one is held, on its own.
+    let mut two_late = steps(Some(1700), None);
+    two_late.push(made_up("POST", "/_ship/check/in/open", at(1800), Some((403, b"")), Some(at(1801))));
+    assert_eq!(judge_passed(&two_late), Err("2 heads for open were seen, not one".into()));
+    // `open` is matched by its exact address, a query aside: a `POST /_ship/check/in/opening` beside
+    // an otherwise passing record leaves the judgment as it was, and `open?x=1` counts as `open`.
+    let mut beside = steps(Some(1700), None);
+    beside.push(made_up("POST", "/_ship/check/in/opening", at(1750), Some((404, b"")), Some(at(1751))));
+    assert_eq!(judge_passed(&beside), Ok(()));
+    let mut queried = steps(Some(1700), None);
+    queried.push(made_up("POST", "/_ship/check/in/open?x=1", at(1750), Some((403, b"")), Some(at(1751))));
+    assert_eq!(judge_passed(&queried), Err("2 heads for open were seen, not one".into()));
+    // One `open`, early, not whole: it fails.
+    assert_eq!(judge_passed(&steps(None, Some(500))), Err("open came before the last step's answer was delivered".into()));
+    // One `open`, whole and answered 200, but stamped before the held answer was delivered: it fails,
+    // on the order.
+    assert_eq!(judge_passed(&steps(Some(500), None)), Err("open came before the last step's answer was delivered".into()));
+    // None: it fails.
+    assert_eq!(judge_passed(&steps(None, None)), Err("0 heads for open were seen, not one".into()));
+    // The order of the steps is by their stamps, not the list's: the list in another order passes.
+    let mut shuffled = steps(Some(1700), None);
+    shuffled.reverse();
+    assert_eq!(judge_passed(&shuffled), Ok(()));
+    // A step stamped out of its order fails; so does a second verdict, or an `out` address.
+    let mut swapped = steps(Some(1700), None);
+    swapped[1].arrived = at(25);
+    assert!(judge_passed(&swapped).is_err());
+    let mut twice = steps(Some(1700), None);
+    twice.push(made_up("GET", "/_ship/check/in/fetch?v=sealed", at(1650), Some((200, b"in")), Some(at(1651))));
+    assert!(judge_passed(&twice).is_err());
+    let mut out = steps(Some(1700), None);
+    out.push(made_up("GET", "/_ship/check/out/fetch", at(25), Some((200, b"out")), Some(at(26))));
+    assert!(judge_passed(&out).is_err());
 }
 
 // The verdict's functions, with made-up records: no Chrome, no network, no clock.
@@ -2076,6 +2778,331 @@ fn the_first_check_holds_to_the_same_rule_as_every_try() {
 fn a_path_is_written_as_a_file_address_byte_by_byte() {
     assert_eq!(file_address(Path::new("/tmp/a b#c?d%e/enter-0.html")), "file:///tmp/a%20b%23c%3Fd%25e/enter-0.html");
     assert_eq!(file_address(Path::new("/var/x_y~z.-/f")), "file:///var/x_y~z.-/f");
+}
+
+/// `read_whole` over these bytes, as a connection that then ends.
+fn whole_of(bytes: &[u8], head_limit: usize, body_limit: usize, needs_length: bool) -> Result<Whole, String> {
+    let mut reader = std::io::Cursor::new(bytes.to_vec());
+    read_whole(&mut |buf| reader.read(buf), head_limit, body_limit, needs_length)
+}
+
+#[test]
+fn the_forwarder_takes_a_message_as_whole_only_when_it_is() {
+    let answer = |body: &str, length: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{length}Connection: close\r\n\r\n{body}").into_bytes();
+    // As long as it says.
+    assert_eq!(whole_of(&answer("in", "Content-Length: 2\r\n"), 1024, 1024, true).unwrap().body, b"in");
+    // It says three bytes, and ends after `in`.
+    assert_eq!(whole_of(&answer("in", "Content-Length: 3\r\n"), 1024, 1024, true), Err("it ended after 2 of its 3 bytes".into()));
+    // More than it says.
+    assert!(whole_of(&answer("inx", "Content-Length: 2\r\n"), 1024, 1024, true).is_err());
+    // An answer with no length, a length twice, a length that is not a number.
+    assert_eq!(whole_of(&answer("in", ""), 1024, 1024, true), Err("it says no length".into()));
+    assert!(whole_of(&answer("in", "Content-Length: 2\r\nContent-Length: 2\r\n"), 1024, 1024, true).is_err());
+    assert!(whole_of(&answer("in", "Content-Length: +2\r\n"), 1024, 1024, true).is_err());
+    // A request with no length has no body.
+    assert_eq!(whole_of(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 1024, 0, false).unwrap(), Whole { head: b"GET / HTTP/1.1\r\nHost: x".to_vec(), body: Vec::new() });
+    // A head whose end comes at its limit is whole; one byte past it, not.
+    let head = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    assert!(whole_of(head, head.len(), 0, false).is_ok());
+    assert_eq!(whole_of(head, head.len() - 1, 0, false), Err(format!("its head did not end within {} bytes", head.len() - 1)));
+    // A body that crosses its limit.
+    assert_eq!(whole_of(&answer("in", "Content-Length: 2\r\n"), 1024, 1, true), Err("its body of 2 bytes is over 1".into()));
+    // An early end before the head's, and a read that fails.
+    assert_eq!(whole_of(b"HTTP/1.1 200 OK\r\n", 1024, 1024, true), Err("it ended before its head did".into()));
+    let failing = read_whole(&mut |_| Err(std::io::ErrorKind::ConnectionReset.into()), 1024, 1024, true);
+    assert!(matches!(failing, Err(why) if why.starts_with("a read failed")));
+    // A message that names a Transfer-Encoding is not whole, on either side, whatever its length says.
+    assert_eq!(whole_of(&answer("2\r\nin\r\n0\r\n\r\n", "Transfer-Encoding: chunked\r\n"), 1024, 1024, true), Err("it names a Transfer-Encoding".into()));
+    assert_eq!(whole_of(&answer("in", "Content-Length: 2\r\ntransfer-encoding: identity\r\n"), 1024, 1024, true), Err("it names a Transfer-Encoding".into()));
+    assert_eq!(whole_of(b"POST /_ship/check/in/open HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", 1024, 1024, false), Err("it names a Transfer-Encoding".into()));
+}
+
+/// A reader over `parts`, one read for each, and then an end; and a clock that tells, for each read
+/// made, a second later than the one before.
+fn parted(parts: Vec<Vec<u8>>) -> (impl FnMut(&mut [u8]) -> std::io::Result<usize>, std::rc::Rc<std::cell::Cell<u64>>) {
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let counted = reads.clone();
+    let mut parts = std::collections::VecDeque::from(parts);
+    let read = move |buf: &mut [u8]| {
+        counted.set(counted.get() + 1);
+        match parts.pop_front() {
+            Some(part) => {
+                assert!(part.len() <= buf.len(), "a part longer than the read");
+                buf[..part.len()].copy_from_slice(&part);
+                Ok(part.len())
+            }
+            None => Ok(0),
+        }
+    };
+    (read, reads)
+}
+
+/// `read`, which holds, at every read after the first (each one a read of the body, in the test
+/// below), that the head has already been told of.
+fn after_head_told(mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>, reads: std::rc::Rc<std::cell::Cell<u64>>, told: std::rc::Rc<std::cell::Cell<bool>>) -> impl FnMut(&mut [u8]) -> std::io::Result<usize> {
+    move |buf| {
+        if reads.get() >= 1 {
+            assert!(told.get(), "the body was read before the head was told of");
+        }
+        read(buf)
+    }
+}
+
+#[test]
+fn a_request_is_stamped_when_its_head_is_whole() {
+    let base = Instant::now();
+    let head = b"POST /_ship/check/in/open HTTP/1.1\r\nHost: probe-0-zod.localhost\r\nContent-Length: 40\r\n\r\n".to_vec();
+    // A `POST` whose body comes later, in two reads after its head's: it keeps its head's stamp.
+    let body = b"pass=0123456789abcdef0123456789abcdef&sea".to_vec();
+    let (read, reads) = parted(vec![head.clone(), body[..20].to_vec(), body[20..40].to_vec()]);
+    let told_yet = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut read = after_head_told(read, reads.clone(), told_yet.clone());
+    let mut clock = || base + Duration::from_secs(reads.get());
+    let mut told = Vec::new();
+    let request = read_request(&mut read, &LIMITS, &mut clock, &mut |head, at| {
+        told_yet.set(true);
+        told.push((head.to_vec(), at));
+    })
+    .unwrap();
+    assert_eq!(told, [(head[..head.len() - 4].to_vec(), base + Duration::from_secs(1))], "told of the head when it was whole");
+    assert_eq!(request.arrived, base + Duration::from_secs(1), "the stamp is the head's");
+    assert_eq!((request.head.as_slice(), request.body.as_deref()), (&head[..head.len() - 4], Ok(&body[..40])));
+    assert_eq!(reads.get(), 3, "the body came after the head");
+    // A `POST` for `open` whose body never comes: its head is still told of, with its stamp, and its
+    // body is not whole.
+    let (read, reads) = parted(vec![head.clone()]);
+    let told_yet = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut read = after_head_told(read, reads.clone(), told_yet.clone());
+    let mut clock = || base + Duration::from_secs(reads.get());
+    let mut told = Vec::new();
+    let request = read_request(&mut read, &LIMITS, &mut clock, &mut |head, at| {
+        told_yet.set(true);
+        told.push((String::from_utf8_lossy(head).into_owned(), at));
+    })
+    .unwrap();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].0.starts_with("POST /_ship/check/in/open "));
+    assert_eq!(request.body, Err("it ended after 0 of its 40 bytes".into()));
+    // A head that is not whole is not told of.
+    let (mut read, _) = parted(vec![head[..20].to_vec()]);
+    let mut told = 0;
+    assert!(read_request(&mut read, &LIMITS, &mut Instant::now, &mut |_, _| told += 1).is_err());
+    assert_eq!(told, 0);
+}
+
+/// How long a stopping test waits on a channel, or for a flag, before it fails with its own words.
+/// It only bounds the test: no verdict leans on it.
+const STOP_WAIT: Duration = Duration::from_secs(30);
+
+/// The stopping tests' limit for an ordinary stop: beyond their own 30-second waits, so that their
+/// verdict cannot lean on it.
+const STOP_TESTS_LIMIT: Duration = Duration::from_secs(120);
+
+/// A flag set when its holder goes, however it goes.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The ship of the stopping tests, on a thread of its own (its handle, with its port): it takes one
+/// connection, and then lets go of its listener; it reads a request, says over `whole` that it has a
+/// whole head (only then), and answers (200, `in`) only when told to over `answer`. So the worker
+/// carrying that request is held until the test says. When `answer` is let go of without a word,
+/// or a wait runs out, it ends without answering, and so lets the worker go. `ended` is set as the
+/// thread ends.
+fn held_ship(whole: mpsc::Sender<()>, answer: mpsc::Receiver<()>, ended: Arc<AtomicBool>) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let thread = std::thread::spawn(move || {
+        let _ended = SetOnDrop(ended);
+        let until = Instant::now() + STOP_WAIT;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return,
+            }
+        };
+        drop(listener);
+        let _ = stream.set_nonblocking(false);
+        let mut raw = Vec::new();
+        let whole_head = |raw: &[u8]| raw.windows(4).any(|window| window == b"\r\n\r\n");
+        read_until(&mut stream, &mut raw, Instant::now() + STOP_WAIT, &whole_head);
+        if !whole_head(&raw) || whole.send(()).is_err() {
+            return;
+        }
+        if answer.recv_timeout(STOP_WAIT).is_ok() {
+            write_within(&mut stream, b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nin", Instant::now() + STOP_WAIT);
+        }
+    });
+    (port, thread)
+}
+
+/// What a stopping test keeps: the word to the ship to answer, and its two threads (the ship's and
+/// the one stopping the forwarder). When it is dropped, the guard lets go of the answer channel if
+/// it still holds the sender, and joins each thread whose handle it still holds. It counts each of
+/// its own joins once that join has returned (`joins`).
+struct Stopping {
+    answer: Option<mpsc::Sender<()>>,
+    ship: Option<std::thread::JoinHandle<()>>,
+    stopper: Option<std::thread::JoinHandle<Option<Result<Vec<Forwarded>, String>>>>,
+    joins: Arc<AtomicUsize>,
+}
+
+impl Stopping {
+    /// Tell the ship to answer.
+    fn answer(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            answer.send(()).expect("the ship had gone");
+        }
+    }
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        // Let go of the word without sending it: the ship ends without answering, which lets the worker go.
+        self.answer = None;
+        if let Some(ship) = self.ship.take() {
+            let _ = ship.join();
+            self.joins.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(stopper) = self.stopper.take() {
+            let _ = stopper.join();
+            self.joins.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The payload of the panic the third stopping test raises on purpose, so that it is told from any
+/// other.
+struct PanicWhileHeld;
+
+/// How a stopping test ends: stopping by `finish`; by the forwarder dropped inside a panic that is
+/// caught; or by `finish`, with a panic raised in the test while the worker is still held.
+#[derive(Clone, Copy, PartialEq)]
+enum Ending {
+    Finish,
+    Unwind,
+    PanicWhileHeld,
+}
+
+/// One stopping test: a forwarder whose connections' limit (60 s) and stopping limit (120 s) are
+/// long enough never to matter, one worker held by the ship with a request, and then stopping on
+/// another thread. Once the forwarder shows that stopping has begun, and 200 ms more, it is noted
+/// whether stopping had returned (its worker is held, so it must not have; the 200 ms only make a
+/// forwarder that does not wait more likely to be caught, and cannot fail one that does). Then the
+/// ship is told to answer, and stopping must have returned with every worker ended and sixteen joins
+/// counted, and must not have returned early. With `PanicWhileHeld`, a panic is raised once stopping
+/// has begun, while the worker is held, and caught: the fixture then lets the ship go and joins both
+/// threads, and the sixteen joins are counted all the same.
+fn stopping_case(ending: Ending) {
+    let (has_whole, whole) = mpsc::channel();
+    let (answer, to_answer) = mpsc::channel();
+    let ship_ended = Arc::new(AtomicBool::new(false));
+    let (port, ship) = held_ship(has_whole, to_answer, ship_ended.clone());
+    // The guard, made before the forwarder is started, so that a forwarder that fails to start cannot
+    // leave the ship's thread unjoined.
+    let fixture_joins = Arc::new(AtomicUsize::new(0));
+    let fixture = Stopping { answer: Some(answer), ship: Some(ship), stopper: None, joins: fixture_joins.clone() };
+    let forwarder = Forwarder::start(port, false, None, Limits { life: Duration::from_secs(60), stop: STOP_TESTS_LIMIT, ..LIMITS });
+    let (alive, joined, stopping) = (forwarder.alive.clone(), forwarder.joined.clone(), forwarder.stop.clone());
+    let forwarder_port = forwarder.port;
+    // When stopping returned, and how many workers were alive then.
+    let returned = Arc::new(AtomicBool::new(false));
+    let alive_then = Arc::new(AtomicUsize::new(usize::MAX));
+    let run = {
+        let (returned, alive_then, alive, joined) = (returned.clone(), alive_then.clone(), alive.clone(), joined.clone());
+        let ship_ended = ship_ended.clone();
+        move || {
+            // Held as this call's own, so that on unwinding it goes before the forwarder, if the
+            // forwarder is still here.
+            let mut fixture = fixture;
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, forwarder_port)).unwrap();
+            client.write_all(b"GET /held HTTP/1.1\r\nHost: probe-0-zod.localhost\r\n\r\n").unwrap();
+            whole.recv_timeout(STOP_WAIT).expect("the ship did not have a whole head of the request within 30 s");
+            fixture.stopper = Some({
+                let (returned, alive_then, alive) = (returned.clone(), alive_then.clone(), alive.clone());
+                std::thread::spawn(move || {
+                    let finished = if ending == Ending::Unwind {
+                        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _held = forwarder;
+                            panic!("a case failed while the forwarder ran");
+                        }));
+                        assert!(unwound.is_err());
+                        None
+                    } else {
+                        Some(forwarder.finish())
+                    };
+                    alive_then.store(alive.load(Ordering::SeqCst), Ordering::SeqCst);
+                    returned.store(true, Ordering::SeqCst);
+                    finished
+                })
+            });
+            let until = Instant::now() + STOP_WAIT;
+            while !stopping.load(Ordering::SeqCst) {
+                assert!(Instant::now() < until, "stopping did not begin within 30 s");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if ending == Ending::PanicWhileHeld {
+                std::panic::panic_any(PanicWhileHeld);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let returned_early = returned.load(Ordering::SeqCst);
+            fixture.answer();
+            let finished = fixture.stopper.take().expect("the stopping thread").join().expect("the stopping thread failed");
+            assert!(returned.load(Ordering::SeqCst));
+            assert_eq!(joined.load(Ordering::SeqCst), FORWARDER_CREW, "stopping returned without joining every worker");
+            assert_eq!(alive_then.load(Ordering::SeqCst), 0, "a worker was alive when stopping returned");
+            assert!(!returned_early, "stopping returned while its worker was held");
+            if let Some(finished) = finished {
+                let seen = finished.expect("the forwarder's case failed");
+                assert_eq!((seen.len(), seen[0].target.as_str()), (1, "/held"));
+            }
+            drop(client);
+            drop(fixture);
+            assert!(ship_ended.load(Ordering::SeqCst), "the ship's thread was left behind");
+        }
+    };
+    if ending == Ending::PanicWhileHeld {
+        // Only the panic raised on purpose is taken; any other is passed on.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Err(payload) if payload.is::<PanicWhileHeld>() => {}
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(()) => panic!("the panic raised on purpose was not raised"),
+        }
+        assert_eq!(fixture_joins.load(Ordering::SeqCst), 2, "the guard did not join both of its threads");
+        assert!(ship_ended.load(Ordering::SeqCst), "the ship's thread was left behind");
+        assert!(returned.load(Ordering::SeqCst), "the stopping thread was left behind");
+        assert_eq!(joined.load(Ordering::SeqCst), FORWARDER_CREW, "stopping returned without joining every worker");
+        assert_eq!(alive.load(Ordering::SeqCst), 0, "a worker was alive after the fixture went");
+    } else {
+        run();
+    }
+}
+
+#[test]
+fn stopping_the_forwarder_waits_for_its_held_worker() {
+    stopping_case(Ending::Finish);
+}
+
+#[test]
+fn unwinding_past_the_forwarder_waits_for_its_held_worker() {
+    stopping_case(Ending::Unwind);
+}
+
+#[test]
+fn a_panic_while_the_worker_is_held_leaves_nothing_behind() {
+    stopping_case(Ending::PanicWhileHeld);
+}
+
+#[test]
+fn the_forwarder_takes_out_the_allowlist_alone() {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection-Allowlist: (response-origin)\r\nconnection-allowlist: (\"x\")\r\nX-Connection-Allowlist: kept\r\nContent-Length: 2";
+    assert_eq!(without_allowlist(head), "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Connection-Allowlist: kept\r\nContent-Length: 2");
 }
 
 #[test]

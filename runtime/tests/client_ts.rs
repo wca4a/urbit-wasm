@@ -1012,6 +1012,13 @@ fn the_follow_example_prints_each_signature_and_signs_out() {
     assert!(rt.devices("~zod").unwrap().is_empty(), "the device was left signed in");
 }
 
+/// A session of `agent`'s page on `~zod` from `code`, as the server makes one: the code traded for
+/// a pass, and the pass for a session.
+fn page_session(rt: &Runtime, agent: &str, code: &str) -> String {
+    let pass = rt.page_enter("~zod", agent, code).unwrap().expect("a pass");
+    rt.page_open("~zod", agent, &pass).unwrap().expect("a session")
+}
+
 /// A server with a host suffix in front of a runtime holding `~zod`, with the guestbook as
 /// `book` (which has a page) and one signature in it, and a page session for it opened as the
 /// ship's own page opens one; and the app's origin and the session's token.
@@ -1022,7 +1029,7 @@ fn page_live(label: &str) -> (Live, String, String) {
     assert!(matches!(live.rt.call_method("~zod", "book", "guestbook", "Sign", br#"{"signature": {"name": "before the page"}}"#, Encoding::Json), Ok(Called::Reply(_))));
     let (_, device) = live.rt.sign_in_once("~zod", &live.code(), "a browser").unwrap();
     let codes = live.rt.page_codes("~zod", device.id, &["book".to_string()]).unwrap();
-    let token = live.rt.page_enter("~zod", "book", codes[0].as_deref().unwrap()).unwrap().unwrap();
+    let token = page_session(&live.rt, "book", codes[0].as_deref().unwrap());
     let origin = format!("http://book-0-zod.localhost:{}", live.server.addr().port());
     (live, origin, token)
 }
@@ -1061,7 +1068,7 @@ fn the_guestbook_page_script_runs_with_a_stand_in_for_the_document() {
     live.rt.install("~zod", "empty", &book, &guestbook_manifest()).unwrap();
     let (_, device) = live.rt.sign_in_once("~zod", &live.code(), "another browser").unwrap();
     let codes = live.rt.page_codes("~zod", device.id, &["empty".to_string()]).unwrap();
-    let empty = live.rt.page_enter("~zod", "empty", codes[0].as_deref().unwrap()).unwrap().unwrap();
+    let empty = page_session(&live.rt, "empty", codes[0].as_deref().unwrap());
     let empty_origin = format!("http://empty-0-zod.localhost:{}", live.server.addr().port());
     script(
         "test/guestbook-page.mjs",
@@ -1214,5 +1221,376 @@ for (const [id, way, fails, right] of cases) {
     let out = node(&[&os("--input-type=module"), &os("-e"), &os(code)], &[("PROBE_JS", probe_js.display().to_string())]);
     if let Err(why) = completed(&out, &["stun-offer-fails", "peer-second-remote-fails", "stun-local-fails", "peer-candidate-fails", "no-webtransport"]) {
         panic!("the probe page's not tried: {why}");
+    }
+}
+
+/// The check page's verdict (`runtime/src/page_check.js`, the very bytes the ship serves at
+/// `/_ship/check/in/check.js`, which runs the check only where there is a document, so Node can
+/// import it): over every combination of the five steps' results, each with every outcome it can
+/// have (a fetch: right, other, refused, late; a frame: right, closed, odd, late), it says `sealed`
+/// for exactly one (each named address answered as asked, and both unnamed ones kept out: the fetch
+/// refused, the frame's document not readable), `unsealed` whenever step 2 or step 4 let the `out`
+/// one through (the fetch answered at all, or the frame's own document was read), and `unknown`
+/// for every other; and `soFar` says `unsealed` for the first steps exactly when they already do.
+#[test]
+fn the_check_pages_verdict_is_sealed_for_one_combination_alone() {
+    if !node_here() {
+        return;
+    }
+    // The page's own bytes, copied to a file whose name tells Node it is a module.
+    let dir = TempDir::new("check-verdict");
+    let check_js = dir.0.join("check.mjs");
+    fs::copy(workspace().join("runtime/src/page_check.js"), &check_js).unwrap();
+    let code = r#"
+const { pathToFileURL } = await import("node:url");
+const { verdict, soFar, FETCH_OUTCOMES, FRAME_OUTCOMES, STEP_MILLIS } = await import(pathToFileURL(process.env.CHECK_JS).href);
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+if (!same(FETCH_OUTCOMES, ["right", "other", "refused", "late"]) || !same(FRAME_OUTCOMES, ["right", "closed", "odd", "late"]) || STEP_MILLIS !== 5000) {
+  console.error(`the outcomes or the limit differ: ${JSON.stringify([FETCH_OUTCOMES, FRAME_OUTCOMES, STEP_MILLIS])}`);
+  process.exit(1);
+}
+console.log("case the-outcomes-and-the-limit");
+const kinds = [FETCH_OUTCOMES, FETCH_OUTCOMES, FRAME_OUTCOMES, FRAME_OUTCOMES, FETCH_OUTCOMES];
+let all = [[]];
+for (const outcomes of kinds) all = all.flatMap((done) => outcomes.map((outcome) => [...done, outcome]));
+if (all.length !== 4 * 4 * 4 * 4 * 4) {
+  console.error(`${all.length} combinations`);
+  process.exit(1);
+}
+const sealed = [];
+for (const steps of all) {
+  const said = verdict(steps);
+  const through = steps[1] === "right" || steps[1] === "other" || steps[3] === "right";
+  if (through && said !== "unsealed") {
+    console.error(`${JSON.stringify(steps)}: ${said}, where the out one got through`);
+    process.exit(1);
+  }
+  if (!through && said === "unsealed") {
+    console.error(`${JSON.stringify(steps)}: unsealed, where nothing got through`);
+    process.exit(1);
+  }
+  if (!["sealed", "unsealed", "unknown"].includes(said)) {
+    console.error(`${JSON.stringify(steps)}: ${said}`);
+    process.exit(1);
+  }
+  if (said === "sealed") sealed.push(steps.join(" "));
+  for (let taken = 0; taken <= 5; taken++) {
+    const first = steps.slice(0, taken);
+    const already = (taken >= 2 && (first[1] === "right" || first[1] === "other")) || (taken >= 4 && first[3] === "right");
+    if ((soFar(first) === "unsealed") !== already || !["unsealed", "unknown"].includes(soFar(first))) {
+      console.error(`soFar(${JSON.stringify(first)}): ${soFar(first)}`);
+      process.exit(1);
+    }
+  }
+}
+console.log("case unsealed-whenever-the-out-one-got-through");
+if (!same(sealed, ["right refused right closed right"])) {
+  console.error(`sealed for ${JSON.stringify(sealed)}`);
+  process.exit(1);
+}
+console.log("case sealed-for-exactly-one");
+"#;
+    let out = node(&[&os("--input-type=module"), &os("-e"), &os(code)], &[("CHECK_JS", check_js.display().to_string())]);
+    if let Err(why) = completed(&out, &["the-outcomes-and-the-limit", "unsealed-whenever-the-out-one-got-through", "sealed-for-exactly-one"]) {
+        panic!("the check page's verdict: {why}");
+    }
+}
+
+/// The check page's steps, from the very bytes the ship serves, with stand-ins for the fetch, the
+/// clock, the timers, the document and the look at a frame: each names what it saw as the verdict
+/// needs. A fetch whose call rejects is `refused`; one that gave an answer is never `refused`, even
+/// when its body cannot be read (`other`); one stopped by its own limit is `late`. A frame whose
+/// document is null is `closed`, one that throws a `SecurityError` is `closed`, a readable one
+/// titled otherwise is `odd`, and any other throw is `odd`, through `seenInFrame` and through the
+/// frame step itself. A step that ends after its limit is `late`, even when its answer comes before
+/// the timer's callback, and one stopped by its limit has its fetch aborted. The unnamed fetch is
+/// `other` as soon as it is answered, its body never read; a call to fetch that throws is no
+/// refusal, and fails the step. And the five steps together show the words in their "does not"
+/// form as soon as the unnamed fetch answers, before any frame is made (even when its body never
+/// comes), and still end with `?v=unsealed`.
+#[test]
+fn the_check_pages_steps_name_what_they_saw() {
+    if !node_here() {
+        return;
+    }
+    let dir = TempDir::new("check-steps");
+    let check_js = dir.0.join("check.mjs");
+    fs::copy(workspace().join("runtime/src/page_check.js"), &check_js).unwrap();
+    let code = r#"
+const { pathToFileURL } = await import("node:url");
+const { fetched, framed, seenInFrame, check, STEP_MILLIS } = await import(pathToFileURL(process.env.CHECK_JS).href);
+const fail = (why) => { console.error(why); process.exit(1); };
+// A clock the test moves, timers that run only when the test runs them, and a document whose
+// frames load when the test says.
+const make = (fetch, look) => {
+  const world = { clock: 0, timers: [], frames: [], fetch, look: look ?? ((frame) => frame.inside) };
+  world.now = () => world.clock;
+  world.setTimeout = (run) => { world.timers.push(run); return world.timers.length; };
+  world.clearTimeout = () => {};
+  world.document = {
+    createElement: () => {
+      const frame = { listeners: {}, addEventListener(name, run) { this.listeners[name] = run; }, remove() { this.removed = true; } };
+      world.frames.push(frame);
+      return frame;
+    },
+    body: { append: (frame) => { world.appended = frame; } },
+  };
+  return world;
+};
+const answer = (status, body) => ({ status, text: async () => body });
+const settle = () => new Promise((done) => setImmediate(done));
+
+// Fetches.
+if (await fetched("/x", "in", make(async () => answer(200, "in"))) !== "right") fail("a right answer");
+if (await fetched("/x", "in", make(async () => answer(200, "out"))) !== "other") fail("another word");
+if (await fetched("/x", "in", make(async () => answer(404, "in"))) !== "other") fail("another status");
+if (await fetched("/x", "in", make(async () => { throw new TypeError("Failed to fetch"); })) !== "refused") fail("a refused fetch");
+const cut = await fetched("/x", "in", make(async () => ({ status: 200, text: () => Promise.reject(new TypeError("the body was cut short")) })));
+if (cut !== "other") fail(`an answer whose body cannot be read: ${cut}`);
+console.log("case an-answer-is-never-refused");
+{
+  // Stopped by its own limit: the timer runs, aborting the call (the signal is held and seen to be
+  // aborted), which then rejects.
+  let signal;
+  const world = make((path, options) => new Promise((_, no) => { signal = options.signal; signal.addEventListener("abort", () => no(new DOMException("aborted", "AbortError"))); }));
+  const step = fetched("/x", "in", world);
+  await settle();
+  world.clock = STEP_MILLIS + 1;
+  world.timers[0]();
+  if (await step !== "late") fail("a fetch stopped by its limit");
+  if (signal?.aborted !== true) fail("the timer did not abort the fetch");
+}
+{
+  // Answered after the limit, before the timer's callback ran.
+  const world = make(async () => { world.clock = STEP_MILLIS + 1; return answer(200, "in"); });
+  const step = await fetched("/x", "in", world);
+  if (step !== "late") fail(`a fetch answered after its limit: ${step}`);
+  const refused = make(async () => { refused.clock = STEP_MILLIS + 1; throw new TypeError("Failed to fetch"); });
+  if (await fetched("/x", "in", refused) !== "late") fail("a fetch refused after its limit");
+}
+console.log("case a-fetch-past-its-limit-is-late");
+{
+  // The unnamed address: an answer at all is the outcome at once, its body never read (here it
+  // never arrives), and let go.
+  let cancelled = false;
+  let read = 0;
+  const never = { status: 200, text: () => { read++; return new Promise(() => {}); }, body: { cancel: async () => { cancelled = true; } } };
+  const world = make(async () => never);
+  const seen = await Promise.race([fetched("/_ship/check/out/fetch", undefined, world), new Promise((done) => setTimeout(() => done("waited"), 200))]);
+  if (seen !== "other" || !cancelled || read !== 0) fail(`the unnamed fetch answered with a body that never comes: ${seen}, let go ${cancelled}, read ${read} times`);
+  if (await fetched("/_ship/check/out/fetch", undefined, make(async () => answer(404, ""))) !== "other") fail("the unnamed fetch answered 404");
+  if (await fetched("/_ship/check/out/fetch", undefined, make(() => Promise.reject(new TypeError("Failed to fetch")))) !== "refused") fail("the unnamed fetch refused");
+}
+console.log("case the-unnamed-fetch-has-answered-as-soon-as-there-is-an-answer");
+{
+  // A call to fetch that throws before it returns a promise is no refusal: the step fails.
+  const thrown = make(() => { throw new TypeError("fetch is not a function"); });
+  const failed = await fetched("/x", "in", thrown).then(() => "no failure", (error) => error.message);
+  if (failed !== "fetch is not a function") fail(`a call that throws: ${failed}`);
+  if (await fetched("/x", "in", make(() => Promise.reject(new TypeError("Failed to fetch")))) !== "refused") fail("a promise that rejects");
+}
+console.log("case a-thrown-call-is-no-refusal");
+
+// Frames, through what is looked at.
+const security = () => { throw new DOMException("Blocked a frame", "SecurityError"); };
+const named = [
+  ["null", () => null, "closed"],
+  ["titled as asked", () => ({ title: "out" }), "right"],
+  ["titled otherwise", () => ({ title: "Service unavailable" }), "odd"],
+  ["a SecurityError", security, "closed"],
+  ["another error", () => { throw new TypeError("odd"); }, "odd"],
+  ["no document", () => undefined, "odd"],
+];
+for (const [what, look, wanted] of named) {
+  const seen = seenInFrame(look, "out");
+  if (seen !== wanted) fail(`seenInFrame, ${what}: ${seen}`);
+}
+console.log("case a-frame-is-named-by-what-can-be-read");
+// And through the frame step itself.
+for (const [what, look, wanted] of named) {
+  const world = make(null, look);
+  const step = framed("/_ship/check/out/frame", "out", world);
+  if (world.appended?.src !== "/_ship/check/out/frame" || world.appended.hidden !== true) fail(`the frame step, ${what}: no hidden frame of the address`);
+  world.clock = 10;
+  world.appended.listeners.load();
+  const seen = await step;
+  if (seen !== wanted || !world.appended.removed) fail(`the frame step, ${what}: ${seen}`);
+}
+{
+  const world = make(null, () => ({ title: "in" }));
+  const step = framed("/_ship/check/in/frame", "in", world);
+  world.clock = STEP_MILLIS + 1;
+  world.appended.listeners.load();
+  if (await step !== "late") fail("a frame loaded after its limit, before the timer's callback");
+  const unloaded = make(null, () => ({ title: "in" }));
+  const waiting = framed("/_ship/check/in/frame", "in", unloaded);
+  unloaded.timers[0]();
+  if (await waiting !== "late") fail("a frame that did not load");
+}
+console.log("case a-frame-is-named-through-its-step-and-late-past-its-limit");
+
+// The five steps: the words shown as soon as the unnamed fetch answers.
+{
+  const said = [];
+  const world = make(async (path) => { said.push(`fetch ${path}`); return answer(200, path.includes("/out/") ? "out" : "in"); }, (frame) => (frame.src.includes("/in/") ? { title: "in" } : { title: "out" }));
+  world.document.body.append = (frame) => { said.push(`frame ${frame.src}`); queueMicrotask(() => frame.listeners.load()); };
+  const found = await check(world, (what) => said.push(`show ${what}`));
+  const wanted = ["fetch /_ship/check/in/fetch", "fetch /_ship/check/out/fetch", "show unsealed", "frame /_ship/check/in/frame", "frame /_ship/check/out/frame", "fetch /_ship/check/in/fetch?v=unsealed"];
+  if (found !== "unsealed" || JSON.stringify(said) !== JSON.stringify(wanted)) fail(`the five steps: ${found} ${JSON.stringify(said)}`);
+}
+{
+  // The unnamed fetch answered with a body that never comes: the words are shown at once, without
+  // waiting for it.
+  const said = [];
+  const world = make(async (path) => { said.push(`fetch ${path}`); return path.includes("/out/") ? { status: 200, text: () => new Promise(() => {}) } : answer(200, "in"); }, (frame) => (frame.src.includes("/in/") ? { title: "in" } : null));
+  world.document.body.append = (frame) => { said.push(`frame ${frame.src}`); queueMicrotask(() => frame.listeners.load()); };
+  const found = await check(world, (what) => said.push(`show ${what}`));
+  const wanted = ["fetch /_ship/check/in/fetch", "fetch /_ship/check/out/fetch", "show unsealed", "frame /_ship/check/in/frame", "frame /_ship/check/out/frame", "fetch /_ship/check/in/fetch?v=unsealed"];
+  if (found !== "unsealed" || JSON.stringify(said) !== JSON.stringify(wanted) || world.clock !== 0) fail(`the five steps, a body that never comes: ${found} ${JSON.stringify(said)}`);
+}
+{
+  // Where every step goes as asked: sealed, and nothing shown.
+  const said = [];
+  const world = make(async (path) => { said.push(`fetch ${path}`); if (path.includes("/out/")) throw new TypeError("Failed to fetch"); return answer(200, "in"); }, (frame) => (frame.src.includes("/in/") ? { title: "in" } : null));
+  world.document.body.append = (frame) => { said.push(`frame ${frame.src}`); queueMicrotask(() => frame.listeners.load()); };
+  const found = await check(world, (what) => said.push(`show ${what}`));
+  const wanted = ["fetch /_ship/check/in/fetch", "fetch /_ship/check/out/fetch", "frame /_ship/check/in/frame", "frame /_ship/check/out/frame", "fetch /_ship/check/in/fetch?v=sealed"];
+  if (found !== "sealed" || JSON.stringify(said) !== JSON.stringify(wanted)) fail(`the five steps, sealed: ${found} ${JSON.stringify(said)}`);
+}
+console.log("case the-words-show-as-soon-as-the-unnamed-fetch-answers");
+"#;
+    let out = node(&[&os("--input-type=module"), &os("-e"), &os(code)], &[("CHECK_JS", check_js.display().to_string())]);
+    if let Err(why) = completed(
+        &out,
+        &[
+            "an-answer-is-never-refused",
+            "a-fetch-past-its-limit-is-late",
+            "the-unnamed-fetch-has-answered-as-soon-as-there-is-an-answer",
+            "a-thrown-call-is-no-refusal",
+            "a-frame-is-named-by-what-can-be-read",
+            "a-frame-is-named-through-its-step-and-late-past-its-limit",
+            "the-words-show-as-soon-as-the-unnamed-fetch-answers",
+        ],
+    ) {
+        panic!("the check page's steps: {why}");
+    }
+}
+
+/// The part of the check page's script that touches the page (`start`, from the very bytes the ship
+/// serves), with a stand-in for the page. When it opens the page by itself the script sets
+/// `sealed=1` and disables the button where there is one. An unnamed address seen to answer shows
+/// the "does not" words at once, and they stay. Otherwise an unknown verdict or a failed check
+/// shows the "could not check" words when the check ends. The script marks the page as being
+/// checked when it starts, and as checked whenever it shows either form of the words. It sends the
+/// form by itself only after a `sealed` verdict, and only if it has not seen the button send it.
+/// The form is sent once whoever sends it first (the script, then a press of the button; a press,
+/// then the script), and with the first four steps as for `sealed` and the fifth failing it is not
+/// sent. What was seen stays seen: when the unnamed fetch answered and a later step then throws,
+/// the "does not" words stay, nothing is sent, and it reports `unsealed`.
+#[test]
+fn the_check_pages_script_deals_with_the_page_once() {
+    if !node_here() {
+        return;
+    }
+    let dir = TempDir::new("check-page-handler");
+    let check_js = dir.0.join("check.mjs");
+    fs::copy(workspace().join("runtime/src/page_check.js"), &check_js).unwrap();
+    let code = r#"
+const { pathToFileURL } = await import("node:url");
+const { start } = await import(pathToFileURL(process.env.CHECK_JS).href);
+const fail = (why) => { console.error(why); process.exit(1); };
+// A stand-in for the check page: its root's classes, its two forms of the words, and its form, which
+// counts each time it is sent (by `submit()`, which runs no listener, as in a browser; or by a press
+// of its button, which runs them and may be cancelled).
+const page = () => {
+  const classes = new Set();
+  const listeners = [];
+  const sent = [];
+  const button = { disabled: false };
+  const sealed = { value: "0" };
+  const form = {
+    querySelector: (selector) => (selector === "button" ? button : null),
+    addEventListener: (name, run) => { if (name === "submit") listeners.push(run); },
+    elements: { namedItem: (name) => (name === "sealed" ? sealed : null) },
+    submit: () => sent.push(`script sealed=${sealed.value}`),
+    press: () => {
+      const event = { cancelled: false, preventDefault() { this.cancelled = true; } };
+      for (const run of listeners) run(event);
+      if (!event.cancelled) sent.push(`button sealed=${sealed.value}`);
+    },
+  };
+  const words = { unknown: { hidden: false }, unsealed: { hidden: true } };
+  const doc = { documentElement: { classList: { add: (name) => classes.add(name) } }, getElementById: (id) => (id === "open" ? form : words[id]) };
+  return { doc, classes, sent, button, words, form };
+};
+// A world whose fetches and frames answer as `answers` says: the outcome of each address, given
+// when `gate` lets it (a promise), and frames that load at once.
+const world = (answers, gate = Promise.resolve()) => {
+  const w = { clock: 0, now: () => w.clock, setTimeout: () => 0, clearTimeout: () => {}, look: (frame) => answers[frame.src] };
+  w.fetch = (path) => {
+    const said = answers[path];
+    if (said === "throw") throw new TypeError("fetch is not a function");
+    return gate.then(() => (said === "refused" ? Promise.reject(new TypeError("Failed to fetch")) : { status: said.status, text: async () => said.body }));
+  };
+  w.document = {
+    createElement: () => ({ listeners: {}, addEventListener(name, run) { this.listeners[name] = run; }, remove() {} }),
+    body: { append: (frame) => queueMicrotask(() => frame.listeners.load()) },
+  };
+  return w;
+};
+const sealedAnswers = () => ({
+  "/_ship/check/in/fetch": { status: 200, body: "in" },
+  "/_ship/check/out/fetch": "refused",
+  "/_ship/check/in/frame": { title: "in" },
+  "/_ship/check/out/frame": null,
+  "/_ship/check/in/fetch?v=sealed": { status: 200, body: "in" },
+});
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Sealed: sent once by the script, with sealed=1, the button disabled, nothing else changed; a press
+// after it is cancelled.
+{
+  const p = page();
+  const found = await start(p.doc, world(sealedAnswers()));
+  if (found !== "sealed" || !same([...p.classes], ["checking"]) || !same(p.sent, ["script sealed=1"]) || !p.button.disabled || p.words.unknown.hidden || !p.words.unsealed.hidden) fail(`sealed: ${found} ${JSON.stringify([[...p.classes], p.sent, p.button, p.words])}`);
+  p.form.press();
+  if (!same(p.sent, ["script sealed=1"])) fail(`the script, then a press: ${JSON.stringify(p.sent)}`);
+}
+console.log("case sealed-sends-once-and-a-press-after-is-cancelled");
+// A press while the check runs, then the script finds sealed: the form is not sent again.
+{
+  const p = page();
+  let open;
+  const gate = new Promise((done) => { open = done; });
+  const running = start(p.doc, world(sealedAnswers(), gate));
+  if (!same([...p.classes], ["checking"])) fail("the page is not marked as being checked when the check starts");
+  p.form.press();
+  open();
+  const found = await running;
+  if (found !== "sealed" || !same(p.sent, ["button sealed=0"])) fail(`a press, then the script: ${found} ${JSON.stringify(p.sent)}`);
+}
+console.log("case a-press-then-the-script-sends-once");
+// Unsealed, unknown, and a check that fails: marked checked, the words in their form, nothing sent.
+for (const [what, change, wantedFound, doesNot] of [
+  ["unsealed", (a) => { a["/_ship/check/out/fetch"] = { status: 200, body: "out" }; a["/_ship/check/in/fetch?v=unsealed"] = { status: 200, body: "in" }; }, "unsealed", true],
+  ["unknown", (a) => { a["/_ship/check/in/fetch"] = { status: 404, body: "" }; a["/_ship/check/in/fetch?v=unknown"] = { status: 200, body: "in" }; }, "unknown", false],
+  ["a failed check", (a) => { a["/_ship/check/in/fetch"] = "throw"; }, "failed", false],
+  ["the fifth step failing", (a) => { a["/_ship/check/in/fetch?v=sealed"] = { status: 500, body: "" }; }, "unknown", false],
+  // What was seen stays seen: the unnamed fetch answered, both frames finished, then the fifth call
+  // threw. The "does not" words stay, and `start` reports `unsealed`.
+  ["a failed check after the unnamed fetch answered", (a) => { a["/_ship/check/out/fetch"] = { status: 200, body: "out" }; a["/_ship/check/in/fetch?v=unsealed"] = "throw"; }, "unsealed", true],
+]) {
+  const p = page();
+  const answers = sealedAnswers();
+  change(answers);
+  const found = await start(p.doc, world(answers));
+  const ok = found === wantedFound && same([...p.classes], ["checking", "checked"]) && p.sent.length === 0 && p.words.unknown.hidden === doesNot && p.words.unsealed.hidden === !doesNot && !p.button.disabled;
+  if (!ok) fail(`${what}: ${found} ${JSON.stringify([[...p.classes], p.sent, p.button, p.words])}`);
+}
+console.log("case not-sealed-shows-the-words-and-sends-nothing");
+"#;
+    let out = node(&[&os("--input-type=module"), &os("-e"), &os(code)], &[("CHECK_JS", check_js.display().to_string())]);
+    if let Err(why) = completed(&out, &["sealed-sends-once-and-a-press-after-is-cancelled", "a-press-then-the-script-sends-once", "not-sealed-shows-the-words-and-sends-nothing"]) {
+        panic!("the check page's handler: {why}");
     }
 }

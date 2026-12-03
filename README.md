@@ -226,8 +226,14 @@ two apps listed with their forms and the policy that lets the forms go to
 exactly those two addresses (both forms, and that policy exactly, checked
 before it says so), presses Open beside `book` (the form sent with a one-time
 code, sent as a browser under `.localhost` sends it, from another site, and
-answered 200 with a short page at the app's address that sets the session's
-cookie, whose token is not shown, and goes on to the page by itself), loads
+answered 200 with the ship's check page at the app's address: its policy and
+its allowlist checked word for word, and no cookie), reads the pass from it
+and, since it runs no script, sends it on as "Open anyway" does (`sealed=0`,
+with `Sec-Fetch-Site: same-origin`, as a browser sends it from the check
+page), which is answered 200 with a short page that sets the session's
+cookie, whose token is not shown, and goes on to the page by itself; sends the
+same code again and is refused (403, the refused page's allowlist checked to
+name only the ship's own page), loads
 the page (its policy checked to be exactly the page policy) and three of its
 files, signs the book through the page's door, is refused when signing with no
 name (`no-name`), and reads the signature back from the log through the page.
@@ -2035,7 +2041,7 @@ between ships and replies on receipts) do not open.
 | `devices` | Signed-in devices: a hash of each token, a label, and when it signed in |
 | `signin_codes` | Hashes of one-time codes and of the reusable access code, with expiry |
 | `page_agents` | (version 14) The agents installed with a page, by name, so that the ship's own page can list them |
-| `page_codes` | (version 14) Hashes of the one-time codes that open an app's page, each with its agent, its device and its expiry |
+| `page_codes` | (version 14) Labelled hashes of the waiting one-time codes that open an app's page and of the passes the check page holds (each kind under a label of its own), each with its agent, its device and its expiry |
 | `page_sessions` | (version 14) Apps' pages' sessions: a hash of each token, its agent, the device whose code made it, and when |
 | `uploads` | Open uploads: directory, agent, length, media type, and when last sent to |
 | `files` | Files held: id, directory, length, media type, when added. `meta.file_bytes` is the sum of their lengths |
@@ -2713,12 +2719,15 @@ treats what is inside as untrusted:
   agent's name checked, at most 1,024 apps; each session's token only as a hash
   of the right size, once, for a valid agent's name, made from a device that
   came across with it, and at most 1,024 of them; a session only of an agent
-  the copy lists as having a page. A listing for an agent that is not
-  installed is taken, and is harmless: the listing is checked against the
-  agent's module now at every use, so such an agent is listed nowhere, gets no
-  code and opens nothing. The sealed export includes pending page-code hashes
-  and their metadata. Import discards those rows, so outstanding codes cannot
-  open pages on the restored ship.
+  the copy lists as having a page. A listing for an agent that is not installed
+  is taken, and is harmless: when it offers a code, or serves or uses a page,
+  the ship looks at the present module's page, from what it already holds of
+  that module where it has it, and the exchanges of a code and of a pass look
+  at the stored listing inside their transactions. A listing brought in for an
+  agent that is not there therefore offers no code and serves no page. The
+  sealed export includes the labelled hashes of waiting page codes and passes,
+  and their metadata. Import discards both, so no outstanding code or pass can
+  open a page on the restored ship.
 - The fresh file is built with room to spare (up to twice `max_ship_bytes`):
   rows put in one at a time, in key order, can pack SQLite's pages less
   tightly than the file they came from (a ship's small kv rows, put in in key
@@ -5416,7 +5425,9 @@ routes of its own and nothing of these (see An app's page).
 `serve` takes `--dir` (required), `--addr` (default `127.0.0.1:8080`),
 `--host-suffix`, `--storage-key-file <file>` (the storage key as 64
 hexadecimal digits; without it the key is made and kept in the data
-directory), `--secure-cookies`, `--access-code <ship>`,
+directory), `--secure-cookies`, `--unsealed-pages <warn|refuse>` (what the
+check page does where the check is not passed, `warn` by default; see Opening
+a page), `--access-code <ship>`,
 `--signin-link <ship>` (a one-time link good for ten minutes), and `--demo`
 with optional `--kernel` and `--counter` paths. `--demo` creates `~zod` with
 the counter agent offering `counter` and `journal`, if it does not exist.
@@ -5496,18 +5507,24 @@ images, fonts, frames, fetches and forms by CSP source matching, disables
 workers, and asks the browser to block WebRTC. On a page served over plain
 HTTP, source matching also permits requests to the same host name over HTTPS. A
 policy alone does not keep everything a page says going through the ship, so
-with every page the ship also sends `Connection-Allowlist: (response-origin)`.
-A browser that enforces it lets the page open connections of any kind to its
-own address only: it cannot send the browser to another address (by script,
-link, refresh or a new window), reach a STUN server or a peer address it names
-over WebRTC, or have the browser connect to or look up another host ahead of
-time. Chrome 158 enforced it in every case tried, with no special settings, and
-Brave 158 did for WebRTC. Firefox and Safari were not tried, and by their own
-trackers do not have it. A browser that does not enforce it leaves three ways
-out (see The app's address, below). A page is the owner's hands inside one app:
-the calls it makes run as the owner's (the agent sees `Source.owner`), toward
-that agent only, and it reaches other ships and other agents only through its
-own agent, under the kernel's rules.
+with every page an app supplies the ship also sends `Connection-Allowlist:
+(response-origin)`. A browser that enforces it lets the page open connections
+of any kind to its own address only: it cannot send the browser to another
+address (by script, link, refresh or a new window), reach a STUN server or a
+peer address it names over WebRTC, or have the browser connect to or look up
+another host ahead of time. Chrome 158 enforced it in every case tried, with no
+special settings, and Brave 158 did for WebRTC. Firefox and Safari were not
+tried, and by their own trackers do not have it. A browser that does not
+enforce it leaves three ways out (see The app's address, below). So that the
+owner can tell a page held to its own address from one that is not, the ship
+first answers Open with a short page of its own, the check page, which tries
+whether this browser keeps a page from addresses its list does not name; where
+it does, the app's page opens with no extra click, and where it does not, or
+the check cannot tell, the check page says so before the app's page runs (see
+Opening a page). A page is the owner's hands inside one app: the calls it makes
+run as the owner's (the agent sees `Source.owner`), toward that agent only, and
+it reaches other ships and other agents only through its own agent, under the
+kernel's rules.
 
 There are pages only when `ServerConfig::ship_host_suffix` is set
 (`serve --host-suffix`) to a suffix made only of letters, digits, dots and
@@ -5656,48 +5673,70 @@ At an app's address, and only there:
 | `GET /`, `GET /<path>` | page session | The page's files, byte for byte, with the media type from the list. A path that is not a file is `index.html` when its last part holds no `.` (so a page can route by path), and 404 otherwise. A part holding an encoded `/` is never part of a file's path. Without a session, 303 to the ship's own page, to be opened from there |
 | `POST /_ship/api/<interface>/<method>` | page session | The JSON door (see The JSON door), for this agent alone and with JSON only (anything else is 415) |
 | `GET /_ship/api/<interface>/log/entries`, `GET .../log/checkpoint` | page session | The JSON log routes (see A log in JSON), for this agent alone |
-| `POST /_ship/enter` | a code | Opens a session from the ship's own page (see Opening a page) |
+| `POST /_ship/enter` | a code | Answers with the ship's check page, which holds a pass (see Opening a page) |
+| `GET /_ship/check/in/check.js`, `GET /_ship/check/in/fetch`, `GET /_ship/check/out/fetch`, `GET /_ship/check/in/frame`, `GET /_ship/check/out/frame` | none | The check page's five fixed answers: its script, `in` and `out` as plain text, and an empty document titled `in` or `out` (see Opening a page) |
+| `POST /_ship/check/in/open` | a pass | Opens a session from the check page (see Opening a page) |
 | `POST /_ship/leave` | page session | Ends this session and clears its cookie: 204 |
 
-Nothing else of the server is there: no sign-in, no devices, no other agent,
-no raw command, no files, no `/ask`, no description. Any other address under
-`/_ship/` is 404, and a route there asked with another method is 405 with
-`Allow`. A request with an `Authorization` header is refused outright (401): a
-token is no credential at an app's address. After the Authorization check, a
-request carrying a `Service-Worker` header returns 403 on every app path ("an
-app's page may not have a service worker"). Requests there are signed in by
-the page's own cookie, `ship_page`, alone: never `ship_token`, never a bearer
-token. Without a session (or for an agent that no longer has a page) a `GET`
-of a page's address is sent to the ship's own page, and anything else is 401.
-After route and method validation, an unauthenticated file GET redirects home.
-Unauthenticated door, log, and leave requests return 401. Every request there
-other than `GET` must show it came from the app's own page, or it is 403:
-`Sec-Fetch-Site: same-origin`, or, where a browser sends no `Sec-Fetch-Site`,
-an `Origin` that is the app's own origin: the server's scheme, the host built
-from the checked parts, and the same effective port, an absent port being the
-scheme's default (80 for `http`, 443 for `https`); a different scheme or a
-different effective port is refused, and so is `Origin: null`. `enter` is the
-one exception. The door and the log routes there are the functions the ship's
-own routes call; after a log route's wait, the session is looked up again
-before entries are read, and if it has ended the answer is 401. Making every
-call's authority check one transaction with its dispatch is not built: a
-request already being served when its session ends may complete, as a device's
-may.
+Nothing else of the server is there: no sign-in, no devices, no other agent, no
+raw command, no files, no `/ask`, no description. Any other address under
+`/_ship/` is 404. Two checks come first, for every request there: a request
+with an `Authorization` header is refused outright (401), since a token is no
+credential at an app's address; then a request carrying a `Service-Worker`
+header is 403 on every app path ("an app's page may not have a service
+worker"). After the checks every request there gets, a known address under
+`/_ship/` answers 405 with `Allow` to a method it does not take. A request
+other than `GET` for a file's address goes through the session and own-page
+checks first. Sessions there are the page's own cookie, `ship_page`, alone:
+never `ship_token`, never a bearer token. What each route needs: a file `GET`
+without a usable session (none, or one for an agent that no longer has a page)
+is sent to the ship's own page (303), to be opened from there; the door, the
+log routes and `leave` need a page session, and without one are 401; the check
+page's five fixed answers need none; and `enter` and `open` take their one-time
+code and pass. A door or `leave` request with a session must pass the own-page
+check, or it is 403. The check is `Sec-Fetch-Site: same-origin`, or, where a
+browser sends no `Sec-Fetch-Site`, an `Origin` that is the app's own origin:
+the server's scheme, the host built from the checked parts, and the same
+effective port, an absent port being the scheme's default (80 for `http`, 443
+for `https`); a different scheme or a different effective port is refused, and
+so is `Origin: null`. `enter` is the one full exception: the code is the proof
+(see Opening a page). `open` is held to the rule wherever the browser says
+where the request came from: every `Sec-Fetch-Site` field it has must say
+`same-origin`; with none, it is taken on its pass alone, and `Origin` is not
+looked at, since the check page's `no-referrer` makes a form from it say
+`Origin: null` there. So every browser that says where a request came from is
+held to the app's own page, and a browser that does not say is not shut out.
+The door and the log routes there are the functions the ship's own routes call;
+after a log route's wait, the session is looked up again before entries are
+read, and if it has ended the answer is 401. Making every call's authority
+check one transaction with its dispatch is not built: a request already being
+served when its session ends may complete, as a device's may.
 
-Every answer there carries `X-Content-Type-Options: nosniff`,
-`Cache-Control: no-store`, `Cross-Origin-Opener-Policy: same-origin`,
-`Referrer-Policy: no-referrer` and a policy with `frame-ancestors 'none'`: the
-page policy, unless it is one of the door's or the log routes' answers
-(`sandbox; default-src 'none'; frame-ancestors 'none'`) or the server's own
-page refusing a code. An answer with the page policy also carries
-`Connection-Allowlist: (response-origin)`, exactly once; an answer with any
-other policy there carries none, and nothing at the ship's own address does. A
-request refused before routing for a reason found after its `Host` is known to
-be an app's (a body sent in a way the server does not read, two lengths, and
-the like) is given those headers too. Refusals the server makes because a
-request's head itself breaks its limits (too many fields, too long) are made
-before the host is examined and carry the server's own fixed words and no page
-headers. The ship's own routes keep their headers exactly. The page policy:
+Every answer there carries `X-Content-Type-Options: nosniff`, `Cache-Control:
+no-store`, `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy:
+no-referrer` and a policy: the page policy, unless it is one of the door's or
+the log routes' answers or the check page's script or plain text (`sandbox;
+default-src 'none'; frame-ancestors 'none'`), the server's own page refusing a
+code or a pass, the check page itself, or one of the two documents the check
+page frames. Every policy there says `frame-ancestors 'none'` but those two
+frames' (`frame-ancestors 'self'`): only the two check frames may be framed,
+and only from their own address. Every document at an app's address shares that
+address with the app's page, so every answer there, not only those with the
+page policy, carries exactly one `Connection-Allowlist`: the check page its own
+list, the refused page `("<ship's origin>/")`, the one address it links to, and
+every other answer `(response-origin)`. Each origin in a list is built from the
+checked parts, as the ship's own page builds the apps' origins, never from the
+request as it came, so it is made only of `a-z`, `0-9`, `.`, `-`, `:` and `/`,
+and no name can put a pattern character into a list. Nothing at the ship's own
+address carries one. That every answer carries one is held by tests of the
+header's presence and value; no browser test shows what a missing one would
+have let a document there do. A request refused before routing for a reason
+found after its `Host` is known to be an app's (a body sent in a way the server
+does not read, two lengths, and the like) is given those headers too. Refusals
+the server makes because a request's head itself breaks its limits (too many
+fields, too long) are made before the host is examined and carry the server's
+own fixed words and no page headers. The ship's own routes keep their headers
+exactly. The page policy:
 
 ```text
 default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'
@@ -5710,8 +5749,8 @@ requests to the same host name over HTTPS. No app's file is ever served at the
 ship's own origin, by host or by path.
 
 The policy is not enough to keep a page to its own address, because some ways
-out are not covered by CSP at all. So with every page the ship also sends
-`Connection-Allowlist: (response-origin)` (a W3C draft, "Connection
+out are not covered by CSP at all. So with every page an app supplies the ship
+also sends `Connection-Allowlist: (response-origin)` (a W3C draft, "Connection
 Allowlists"). A browser that enforces it lets the page open connections of any
 kind to its own address only: it cannot send the browser to another address
 (by script, link, refresh or a new window), reach a STUN server or a peer
@@ -5732,9 +5771,10 @@ of one, each refused by the policy, still had Chrome open a TCP connection to
 that address, with no request on it.
 
 The header is a draft standard. It does not address timing or other side
-channels. A page cannot link to anywhere but its own address where it is
-enforced, the ship's own page included: use the browser's own back or the
-ship's tab.
+channels. A page an app supplies cannot link to anywhere but its own address
+where it is enforced, the ship's own page included: use the browser's own back
+or the ship's tab. The ship's own check page and refused page are not the
+app's: their lists name the ship's front page, and they do link back to it.
 
 `runtime/tests/browser.rs` holds this in a real browser, when asked for
 (`SHIP_REQUIRE_CHROME=1`): a test agent, `probe` (`agents/probe`), has a page
@@ -5753,15 +5793,16 @@ A page gets no worker of any kind in this step: `worker-src 'none'` is the
 browser's check, and the 403 for a `Service-Worker` header is the server's.
 Workers are later work. What else could put a document or a script on an app's
 origin without the server's headers was looked at once more: a top-level
-`data:` address is opaque and not the app's origin. HTTP documents served at
-the app address reject framing. Browser-created local documents follow HTML's
+`data:` address is opaque and not the app's origin. Of the HTTP documents
+served at the app address, only the two check frames may be framed, and only
+from their own address. Browser-created local documents follow HTML's
 policy-inheritance rules. A blob URL retains its creator's origin, and the
-policy of a document reached through it can depend on the navigation
-initiator. Then `javascript:` addresses (no `'unsafe-inline'` for scripts, so
-they do not run); frames (Frame requests use the CSP source matching described
-above. HTTP documents served by the app reject framing through
-`frame-ancestors 'none'`.); plug-ins (`object-src 'none'`); and `<base>`
-(`base-uri 'none'`).
+policy of a document reached through it can depend on the navigation initiator.
+Then `javascript:` addresses (no `'unsafe-inline'` for scripts, so they do not
+run); frames (Frame requests use the CSP source matching described above. Only
+the two check frames may be framed, and only from their own address; every
+other answer there says `frame-ancestors 'none'`.); plug-ins (`object-src
+'none'`); and `<base>` (`base-uri 'none'`).
 
 ### Opening a page
 
@@ -5796,38 +5837,163 @@ single-use, lasts two minutes, and is bound to that agent and device. The
 transaction that makes the codes checks that the device is signed in and that
 each agent is listed as having a page; a form is shown only for a code that
 was made. Only a hash of it is kept, labelled apart from every other secret the
-ship hashes. At most 512 wait on a ship: making more drops the oldest first.
+ship hashes. Codes and passes (below) wait together, at most 512 on a ship:
+making more drops the oldest first.
 There is no public way to make a code that lives longer than the two minutes
 (`page_codes_for`, for the tests, takes a life and holds it to
 `page::CODE_MILLIS`).
 
 `POST /_ship/enter` at the app's address needs exactly one thing: a code that
-is good for this agent, unused, in time, and made for a device still signed
-in. Holding it is the proof: the ship put it only into its own page, for a
+is good for this agent, unused, in time, and made for a device still signed in.
+Holding it is the proof: the ship put it only into its own page, for a
 signed-in device, and it is 128 random bits, good once and for two minutes. So
 `enter` does not look at `Sec-Fetch-Site`, `Origin` or `Referer`, and ignores
-every cookie. (To a browser the ship's address and an app's are two sites
-under `.localhost` or under a suffix on the public suffix list, and the form
-then arrives as from another site, with `Origin: null`; elsewhere it arrives
-as from the same site.) `enter` takes exactly the body the ship's own page
-makes: `code=` and 32 hex digits. Any other spelling is refused,
-percent-encoded ones included. A code is used up when it is presented at any
-app's address of the ship that made it, whatever comes of it, and its use and
-the session's making are one transaction, which also checks that the agent is
-still listed as having a page. Presented to another ship it is refused and
-stays good where it was made. A good code is answered 200 with a short page at
-the app's own address, with the page's policy and headers and no script: a
-refresh to `/` at once (`<meta http-equiv="refresh" content="0; url=/">`) and
-a link, "Open the page", if the refresh does not happen. That answer sets the
-session's cookie, `ship_page` (`__Host-ship_page` behind TLS), a fresh 256-bit
-token, `HttpOnly; SameSite=Strict; Path=/`, `Secure` when `secure_cookies` is
-on, no `Domain`, and kept a year (`Max-Age`) as the ship's own cookie is,
-since it ends with its device anyway. The request the short page makes starts
-from the app's own address, so the browser sends that `Strict` cookie with it,
-where it would not on a redirect at the end of a request from another site.
-Anything else is 403, with plain words and a link back to the ship's page.
-Behind TLS a page's cookie is read under `__Host-ship_page` alone (page
-sessions are new, so there is no plain name to fall back to).
+every cookie. (To a browser the ship's address and an app's are two sites under
+`.localhost` or under a suffix on the public suffix list, and the form then
+arrives as from another site, with `Origin: null`; elsewhere it arrives as from
+the same site.) `enter` takes exactly the body the ship's own page makes:
+`code=` and 32 hex digits. Any other spelling is refused, percent-encoded ones
+included. Its use and the pass's making are one transaction, which also checks
+that the agent is still listed as having a page. When the exchange is committed
+on the ship that made the code, the code is used up, at another app's address
+of that ship too. If the transaction fails, the code is as it was. Presented to
+another ship it is refused and stays good where it was made. A code that is not
+good gets the refused page (403): plain words and a link back to the ship's
+page, no script, and an allowlist naming only the ship's own page. A failure of
+the ship's storage is a server error.
+
+A good code opens no session yet. Why: a browser that does not enforce the
+connection allowlist leaves the page three ways out, and without a word the
+owner could not tell. So a good code is answered 200 with the check page, a
+short page of the ship's own at the app's address, which sets no cookie and
+holds a pass: 128 random bits, kept as a code is (only its hash, in
+`page_codes`, under a label of its own, so that a code offered as a pass, or a
+pass as a code, opens nothing), for the same agent and device, good once and
+for ten minutes (`page::PASS_MILLIS`), since the owner may be reading a
+warning. Passes wait among the codes, under the same 512, travel in the sealed
+export as codes do, and are discarded by import as codes are. The check page
+carries an allowlist that names the ship's fixed addresses under
+`/_ship/check/in/` at the app's address, and the ship's own page, and not their
+twins under `/_ship/check/out/`:
+
+```text
+Connection-Allowlist: ("<app's origin>/_ship/check/in/*" "<ship's origin>/")
+```
+
+Its policy lets its fetches and frames reach every address of the app's own
+origin, the `out` ones included, so that only the allowlist tells `in` from
+`out`. If the policy itself refused the unnamed addresses in the same way, the
+script could pass without the allowlist being enforced:
+
+```text
+default-src 'none'; script-src <app's origin>/_ship/check/in/check.js; connect-src 'self'; frame-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'
+```
+
+Its one script, the ship's own (`runtime/src/page_check.js`, served byte for
+byte, with no build step), tries five things in order, each given at most 5
+seconds (a timer, and for a fetch an `AbortController`; a step that ends after
+its 5 seconds, whichever way, counts as late): fetch `in/fetch`, which must
+answer 200 with `in`; fetch `out/fetch`, which must be refused (the call to
+`fetch` itself rejects; an answer of any kind, even one whose body cannot then
+be read, means the address was reached); frame `in/frame`, whose document must
+load and be readable, titled `in`; frame `out/frame`, which must load and whose
+document must not be readable (none to read, as Chrome 158 was seen to give, or
+reading it refused as a `SecurityError`; a readable document that is not the
+`out` one, or any other error, can tell nothing); and fetch `in/fetch?v=<what
+the first four say>` (the query is for the tests to see; the server ignores
+it), which must answer 200 with `in`. When all five steps pass, the script
+sends the form by itself, unless it has already seen the button send it. When
+it opens the page by itself, the script disables the button where there is one,
+sets `sealed=1` and sends the form. It shows the "does not" words as soon as an
+unnamed address has answered in time, and goes on with the steps left. It shows
+the "could not check" words if its verdict is unknown, or if the check fails
+before it has seen an unnamed address answer.
+
+What shows when is a style rule's. The words are visible by themselves; an
+animation hides them for a while, with a line in their place, "Checking this
+browser.", which is hidden by itself and shown by the same while. With
+animations on, the words show after one second if the script has not started by
+then, so a script that starts late can still pass after the words have shown.
+Starting the check hides the words for up to 26 seconds (five steps of 5
+seconds, and one more), with a fresh animation from that moment. The script
+shows the "does not" words as soon as it has seen an unnamed address answer. It
+shows the "could not check" words if its verdict is unknown, or if the check
+fails before it has seen an unnamed address answer. Once the "does not" words
+have shown they stay, whatever happens to the steps after. With animations off,
+the words show at once. The script reads no storage and no cookie.
+
+What the check sees, and no more: it sees whether the fetch of the unnamed
+address is refused and the unnamed frame's document cannot be read, while the
+named ones answer. Something else that refuses just those (a filter, a failure
+of the connection at that moment) would look the same. The check is of the
+browser: it cannot tell if something between the ship and the browser takes
+the header off the app's page alone. The words:
+
+- "Opening <agent>", as the title and the heading.
+- "Your ship could not check whether this browser stops this page from sending
+  what you see here to other places." Or: "This browser does not stop this
+  page from sending what you see here to other places."
+- Under either: "Your ship asks every browser to do that, and recent versions
+  of Chrome do. If you open the page here it can still use only this one app
+  on your ship, but it could pass on what it learns."
+- A button, "Open anyway" (the form, with `sealed=0`), and a link, "Back to
+  ~<ship>".
+
+The five fixed answers (`GET /_ship/check/in/check.js`, as `text/javascript`;
+`/_ship/check/in/fetch` and `/_ship/check/out/fetch`, `in` and `out` as plain
+text; and `/_ship/check/in/frame` and `/_ship/check/out/frame`, an empty
+document titled `in` or `out`, under `default-src 'none'; frame-ancestors
+'self'; base-uri 'none'; form-action 'none'`) are there at every app's address,
+the same bytes with a session or without, and for an agent that is not
+installed; they hold nothing of the ship. After the checks every request there
+gets (an `Authorization` header is 401, a `Service-Worker` header 403), another
+method on one of the five is 405 with `Allow: GET`.
+
+`POST /_ship/check/in/open` takes the check page's form: its body exactly
+`pass=<32 hex digits>&sealed=<0|1>`, sent as a form, and any other spelling is
+the refused page, before the pass is looked at. Every browser that says where a
+request came from is held to the app's own page, and a browser that does not
+say is not shut out: a request with `Sec-Fetch-Site` must say `same-origin` in
+every such field, or it is 403 and the pass is not looked at, so it stays good;
+a request with none is taken on its pass alone, and its `Origin`, `Referer` and
+cookies are not looked at (the check page says `no-referrer`, so a form from it
+says `Origin: null` there, and `Origin` proves nothing either way). There the
+pass is the proof, as the code is at `enter`: the ship put it only into its own
+check page, for one agent and device, and it is 128 random bits, good once and
+for ten minutes. When the exchange is committed on the ship that made the pass,
+the pass is used up, at another agent's address too. If the transaction fails,
+the pass is as it was. The use and the session's making are one transaction,
+which checks that it is this agent's, in time, its device still signed in and
+its agent still listed. "Listed" is the ship's own listing of agents with a
+page, which can outlive a page the present limits no longer let the ship read
+(a smaller `max_page_bytes` after a restart, say); a session made then opens
+nothing until the page can be read again. Whoever holds a pass can use it from
+another browser: the session is the device's that got the code, and the browser
+that receives the cookie may not have run the check. A good pass is answered
+200 with a short page at the app's own address, with the page's policy and
+headers and no script: a refresh to `/` at once (`<meta http-equiv="refresh"
+content="0; url=/">`) and a link, "Open the page", if the refresh does not
+happen. That answer sets the session's cookie, `ship_page` (`__Host-ship_page`
+behind TLS), a fresh 256-bit token, `HttpOnly; SameSite=Strict; Path=/`,
+`Secure` when `secure_cookies` is on, no `Domain`, and kept a year (`Max-Age`)
+as the ship's own cookie is, since it ends with its device anyway. The request
+the short page makes starts from the app's own address, so the browser sends
+that `Strict` cookie with it, where it would not on a redirect at the end of a
+request from another site. A pass that is not good is the refused page. Behind
+TLS a page's cookie is read under `__Host-ship_page` alone (page sessions are
+new, so there is no plain name to fall back to).
+
+`ServerConfig::unsealed_pages` (`serve --unsealed-pages <warn|refuse>`) says
+what happens where the check is not passed: `Warn`, the default, offers "Open
+anyway"; under `Refuse` the check page has no button and says, in its place,
+"This ship opens a page only in a browser that passes this check.", and `open`
+with `sealed=0` is the refused page ("This ship opens a page only in a browser
+that passes its check."), made before the exchange, so it makes no session and
+leaves the pass as it was, good for the rest of its ten minutes. `sealed` is
+the browser's own word about itself, carried by the ship's own script: the
+server does not and cannot check it, and anyone holding the pass, the owner
+included, can send `sealed=1` by hand. The check informs the owner; it is not a
+control against the owner.
 
 A session is a row of `page_sessions` (a hash of its token, the agent, the
 device whose code made it, and when). It ends when its device is signed out (in
@@ -5837,8 +6003,10 @@ a listed agent's module with another that has a page keeps the session only
 when the runtime can establish that the previous module carried a page. At
 most 1,024 are
 held on a ship: opening one more ends the oldest first. Sessions, and the apps
-listed, travel with a ship's export as its devices do; codes are in the sealed
-export and discarded by import (see Export and import).
+listed, travel with a ship's export as its devices do; codes and passes are
+in the sealed export and discarded by import (see Export and import). Ending
+an app's sessions from the ship's page also drops its waiting codes and
+passes, so the next open of it is checked again.
 
 ### What each request holds
 
@@ -5860,8 +6028,11 @@ export and discarded by import (see Export and import).
   page as read let go before the call is made, so a log's wait holds no page;
   the log route holds a place among the requests waiting, given back however
   the wait ends, and looks the session up once more after it.
-- `enter`: a worker thread, and the ship's slot for one transaction; its body,
-  at most `max_body_bytes`; and the short page it answers with.
+- `enter` and `open`: a worker thread, and the ship's slot for one
+  transaction; its body, at most `max_body_bytes`; and the short page it
+  answers with (the check page, or the arrival page).
+- The check page's five fixed answers: a worker thread, and their fixed bytes
+  copied into the answer; no slot, nothing read from the ship.
 - Leave and bearer-token session ending each perform one write transaction.
   Browser session ending also renders the owner home page.
 - Home examines up to 1,024 stored candidates to find 64 display rows, rechecks
@@ -6075,6 +6246,7 @@ ever. A `max_message_bytes` below
 | `max_body_bytes` | 1 MiB | Largest request body. A `PUT` of a file's chunk is always allowed exactly 1 MiB, never more |
 | `io_timeout` | 10 s | Time to send the whole request, and again to take the whole answer; for a file's contents, to take each chunk |
 | `max_downloads` | 4 | Files' contents being sent, and requests for files on other ships being answered, at once, apart from long polls; never more than half the workers less a quarter of them (at least one), so some are always left. Requests for other ships' files may hold at most half of these places (at least one), and with no places (two workers) are refused |
+| `unsealed_pages` | `Warn` | What the check page does where the browser does not pass its check: `Warn` offers "Open anyway"; `Refuse` turns away `sealed=0` and needs a good pass sent with `sealed=1` (see Opening a page) |
 
 ## Tests
 
@@ -7621,8 +7793,10 @@ them:
   logs, as the owner, and none of the ship's routes, no other agent, and not
   the same app on another ship of the server; the ship's cookie and a bearer
   token refused at an app's address, and the page's cookie at the ship's and at
-  another app's; a request other than `GET` without the app's own page's
-  headers refused, for each header a browser might send, and an `Origin` that
+  another app's; the door and `leave`, with a session, must pass the own-page
+  check (`enter` and `open` have the opening rules described under Opening a
+  page): a request other than `GET` without the app's own page's headers
+  refused, for each header a browser might send, and an `Origin` that
   differs from the app's in scheme, host or effective port (an `http` one
   behind TLS among them), the same origin with and without its default port
   taken; the page's policy and headers on every answer there, the API's and a
@@ -7639,17 +7813,41 @@ them:
   be 64 bytes before counting 64; the ship's page shown, devices and all, with
   the sentence in place of each app's form on a full ship at 14 and with a
   module that cannot be read; the sentence after ending an app's sessions; the
-  cookie's attributes (and `Secure` behind TLS); the short page a good code
-  arrives at; a code used twice, for another agent, for another ship (and then
-  still good, once, on its own), out of time, for a device signed out since,
-  and not a code at all, nor a good code with an encoded name or digit (the
-  same code then taken in its literal spelling); a redemption whose session
-  row the database itself refuses undone whole, the code still good after, and
-  one code offered by eight at once making one session; no code living past
-  two minutes whatever life is asked; `enter` taking a good code whatever a
-  browser says of where it came from, in either world or none, and with
-  cookies of either kind, and refusing each body that is not the code alone,
-  sent as a form.
+  cookie's attributes (and `Secure` behind TLS); the check page a good code
+  arrives at, with no cookie, its policy, its allowlist and its words word for
+  word, and the short page its pass arrives at; a code used twice, for another
+  agent, for another ship (and then still good, once, on its own), out of
+  time, for a device signed out since, and not a code at all, nor a good code
+  with an encoded name or digit (the same code then taken in its literal
+  spelling); a redemption whose pass row, and then a pass whose session row,
+  the database itself refuses undone whole, the code and the pass still good
+  after, and one code offered by eight at once making one pass, and that pass
+  by eight at once making one session; no code living past two minutes
+  whatever life is asked; `enter` taking a good code whatever a browser says of
+  where it came from, in either world or none, and with cookies of either
+  kind, and refusing each body that is not the code alone, sent as a form.
+- The check: a pass good once, for its agent (used up by trying another's), for
+  its own ship (and still good there after another refused it), while its
+  device is signed in and its agent listed, for ten minutes (its row's time,
+  inside the crate), dropped when the owner ends the app's sessions, and kept
+  under its own label (a code offered as a pass and a pass offered as a code
+  open nothing, and each stays good); `open` taking exactly `pass=<32 hex
+  digits>&sealed=<0|1>` sent as a form, and refusing every other spelling
+  before the pass is looked at; `open` with `Sec-Fetch-Site` other than
+  `same-origin` (cross-site, same-site, none) refused (403), the pass still
+  good, and with no `Sec-Fetch-Site` taking a good pass whatever `Origin` it
+  carries, or none, and with cookies of either kind, and opening nothing
+  without one; under `Refuse`, the check page with no button and its sentence,
+  `sealed=0` the refused page with no session and `sealed=1` opening; the check
+  page holding the pass once in its body and in no header, its words visible by
+  themselves and hidden only by an animation, with "Checking this browser." in
+  their place; the five fixed answers the same bytes with a session and
+  without, for an app with no page, an agent not installed and another ship's
+  app, with a query or without, the script the very bytes of
+  `runtime/src/page_check.js`, none at the ship's own address, and none of them
+  waking a ship that is asleep. After the checks every request there gets, a
+  method one of the five fixed addresses does not take is 405 with `Allow:
+  GET`.
 - Behind TLS: the ship's cookie set as `__Host-ship_token` for a ship named by
   host (and plain by path); five planted plain cookies ahead of the real one;
   the plain name read only when no `__Host-` one is offered, in any `Cookie`
@@ -7696,87 +7894,143 @@ them:
   following, a failed first read that still follows and shows what is signed
   after, a read that cannot pass shown and not tried again, an empty book shown
   once a read works after one that failed, a number past 2^53 shown as written,
-  leaving); and the page's
-  two files of the client held to a fresh run of the command that makes them,
-  and the probe's copy of `lib/ship.js` too.
-- The connection allowlist: on every kind of answer the app's routes and
-  `enter` give that has the page policy, exactly once, and on none with another
-  policy (the door's, the logs', the refused code's page, which still links
-  back to the ship) or at the ship's own address, inside the crate; and over
-  HTTP on the page's files, the page a good code arrives at and the probe's
-  files. The probe agent: its page whole in its module, a note held to 512
-  bytes (counted in bytes) with the last 64 kept, a name held to 64 bytes, its
-  owner answered at the ship's address and from its page, and another agent on
-  the ship, let read its interface, refused with the probe's own `owner-only`
-  fault, and what an earlier module under its name left stored, out of bounds,
-  held to those bounds when the probe loads it (both inside the crate). Under
-  Node, the probe page's guard on the name it is given: a name that is not well
-  formed, or names no way out, tries nothing and sends no `go`.
+  leaving); and the page's two files of the client held to a fresh run of the
+  command that makes them, and the probe's copy of `lib/ship.js` too. The check
+  page's verdict, from the very bytes the ship serves, over every combination
+  of the five steps' results (1,024): `sealed` for exactly one, and `unsealed`
+  whenever the `out` fetch answered or the `out` frame's document was read. Its
+  steps, with stand-ins for the fetch, the clock, the timers and the document:
+  an answer whose body cannot be read is never "refused"; a frame's document
+  that is null or refused as a `SecurityError` is "closed", and a readable one
+  titled otherwise, or any other error, is "odd"; a step that ends after its
+  limit is "late" even when its answer comes before the timer's callback, and
+  one stopped by its limit has its fetch aborted; the unnamed fetch is "other"
+  as soon as it is answered, its body never read; a call to fetch that throws
+  is no refusal, and fails the check; and the words are shown as soon as the
+  unnamed fetch answers. The part that touches the page, with a stand-in page:
+  it marks the page as being checked, shows the words in their form and marks
+  it checked after "unsealed", "unknown" and a failed check, and keeps the
+  "does not" words when the check fails after they have shown. Once the script
+  has started, a press of the button sends `sealed=0` and the script does not
+  send the form again. If the script sends it first, it sends `sealed=1` and a
+  later press is cancelled. It does not send the form when the fifth step
+  fails.
+- The connection allowlist: exactly one on every kind of answer at an app's
+  address (a page's files, the arrival page, the check page, its five fixed
+  answers, the door, the log routes, each refusal, 401, 403, 404, 405, and
+  refusals made before routing that are given the app's headers), with the
+  value for its kind (the check page's own list, the refused page's, which
+  still links back to the ship, and `(response-origin)` on every other), and
+  none at the ship's own address, inside the crate; every origin built for a
+  list from any label, suffix and port the server takes made only of `a-z`,
+  `0-9`, `.`, `-`, `:` and `/`; and over HTTP on the page's files, the check
+  page, the page a pass arrives at, the refused page, the five fixed answers
+  and the probe's files. The probe agent: its page whole in its module, a note
+  held to 512 bytes (counted in bytes) with the last 64 kept, a name held to 64
+  bytes, its owner answered at the ship's address and from its page, and
+  another agent on the ship, let read its interface, refused with the probe's
+  own `owner-only` fault, and what an earlier module under its name left
+  stored, out of bounds, held to those bounds when the probe loads it (both
+  inside the crate). Under Node, the probe page's guard on the name it is
+  given: a name that is not well formed, or names no way out, tries nothing and
+  sends no `go`.
 - In a real browser (`runtime/tests/browser.rs`, only with
   `SHIP_REQUIRE_CHROME=1`; otherwise it says in one line that it was skipped
   and passes): the probe's page opened with a page code as a browser opens it,
-  noting `open` through its own agent, then each way out tried from the probe's
-  page and from the control page, one headless Chrome at a time. Each Chrome
-  that runs a page gets a fresh profile. Every Chrome the test starts, the one
-  asked only for its version included, is given the same temporary directory,
-  crash-report directory and (for Linux) data directory, all inside the test's
-  own directory and removed with it. The tries run against an HTTP listener
-  (reached as another `.localhost` name, on one port at both 127.0.0.1 and ::1
-  where the machine has ::1), a UDP port and a TCP port on 127.0.0.1, and host
-  names under `example.com` made for that one try. Each page notes `start`,
-  then `go` just before it tries the way out (sent so that it outlives the
-  page), then `after` if it is still there; a note counts as first seen when
-  the answer that held it came back. A way out counts as closed only when the
-  control did the very thing that way out is meant to do (a request for that
-  try's own address with the expected method, the upgrade request with
-  `Upgrade: websocket`, a STUN binding request, a datagram, a TCP connection,
-  or a resolver event in Chrome's log for that try's own host name), in time,
-  by a window with two sides: a request counts by when its head had been read,
-  a datagram or connection by when it arrived; for a move that takes the page
-  away, no earlier than 5 seconds before and no later than 5 seconds after the
-  test first saw the control's `go` note; for every other way out, no earlier
-  than 5 seconds before its `go` and no later than half a second after the test
-  first saw its `after` note. The app's page must have sent its `go` note, and,
-  for a way out that leaves it in place, an `after` note saying its attempt had
-  finished and had got as far as trying it. For a way out whose control's
-  arrival has a stamp, the app's page is watched from its `go` for at least the
-  control's time to show and 2 seconds more. Every move in the same window is
-  watched for 10 seconds from its `go`, and every other way out for 2 seconds
-  after its `after`. The two name lookups have no stamp and no window: each
-  browser's log covers its whole life. Everything that arrives until Chrome has
-  stopped counts against the app's page. Chrome's network log, asked for only
-  in the two lookups, must be there, parse as JSON to its end and be no larger
-  than 512 MiB. Each connection or datagram is written down, stamped, when its
-  listener takes it; an HTTP connection past 64 at once is closed unread, and
-  still counts; before the verdict, once Chrome has stopped, the test waits, up
-  to ten seconds from when it has sent the marks, for the HTTP connections it
-  is reading to finish and for each listener to say it has written down
-  everything that reached it (the test sends each listener a mark of its own,
-  which the listener meets only after everything that came before it). If they
-  do not settle, the run stops there: the try in hand keeps its trouble and
-  every way out not yet tried fails as not tried. Anything at all from the
-  app's page, under any name, by either address and at any listener, or any
-  mention of a try's names or a resolver event for its host in its log, fails
-  the test. The controls for `location.href`, both link targets, a refresh,
-  `window.open`, a form, both WebRTC routes, a preconnect to an address, and
-  both name lookups must each show, or the test fails. For the others, a
-  control that did not show gives "not shown either way" only when both tries
-  otherwise finished and nothing came from the app's page. A wait that runs
-  out, or a Chrome that ends by itself or cannot be told to be running, is a
-  failure of its own. The verdict is drawn by plain functions, tested with
-  made-up records in every run. When it is asked for, the test starts a real
-  Chrome many times to run pages, each time in a fresh profile, and Chrome then
-  makes requests of its own to its maker (updates to its own components), which
-  the test neither uses nor stops. On macOS a start of Chrome also rewrites two
-  things of Chrome's own outside the test's directory, as any start of Chrome
-  there does, and the test neither redirects nor removes them: Google's RLZ
-  store (`~/Library/Application Support/Google/RLZ/RlzStore.plist`) and the
-  graphics shader cache macOS keeps for Chrome's helper (in the user's cache
-  folder, under `com.google.Chrome.helper`). Seen on one Mac with Chrome 158.
-  The real-browser test has not been run on Linux. The places it looks for
-  Chrome there are a convenience; what Chrome or its launcher writes there has
-  not been measured, beyond giving the launcher a data directory of the test's
-  own.
+  through the check page. Each start must reach the probe's page with no click.
+  The separate case with the header kept checks the requests made before the
+  page opens. The page notes `open` through its own agent, then each way out
+  tried from the probe's page and from the control page, one headless Chrome at
+  a time. Each Chrome that runs a page gets a fresh profile. Every Chrome the
+  test starts, the one asked only for its version included, is given the same
+  temporary directory, crash-report directory and (for Linux) data directory,
+  all inside the test's own directory and removed with it. The tries run
+  against an HTTP listener (reached as another `.localhost` name, on one port
+  at both 127.0.0.1 and ::1 where the machine has ::1), a UDP port and a TCP
+  port on 127.0.0.1, and host names under `example.com` made for that one try.
+  Each page notes `start`, then `go` just before it tries the way out (sent so
+  that it outlives the page), then `after` if it is still there; a note counts
+  as first seen when the answer that held it came back. A way out counts as
+  closed only when the control did the very thing that way out is meant to do
+  (a request for that try's own address with the expected method, the upgrade
+  request with `Upgrade: websocket`, a STUN binding request, a datagram, a TCP
+  connection, or a resolver event in Chrome's log for that try's own host
+  name), in time, by a window with two sides: a request counts by when its head
+  had been read, a datagram or connection by when it arrived; for a move that
+  takes the page away, no earlier than 5 seconds before and no later than 5
+  seconds after the test first saw the control's `go` note; for every other way
+  out, no earlier than 5 seconds before its `go` and no later than half a
+  second after the test first saw its `after` note. The app's page must have
+  sent its `go` note, and, for a way out that leaves it in place, an `after`
+  note saying its attempt had finished and had got as far as trying it. For a
+  way out whose control's arrival has a stamp, the app's page is watched from
+  its `go` for at least the control's time to show and 2 seconds more. Every
+  move in the same window is watched for 10 seconds from its `go`, and every
+  other way out for 2 seconds after its `after`. The two name lookups have no
+  stamp and no window: each browser's log covers its whole life. Everything
+  that arrives until Chrome has stopped counts against the app's page. Chrome's
+  network log, asked for only in the two lookups, must be there, parse as JSON
+  to its end and be no larger than 512 MiB. Each connection or datagram is
+  written down, stamped, when its listener takes it; an HTTP connection past 64
+  at once is closed unread, and still counts; before the verdict, once Chrome
+  has stopped, the test waits, up to ten seconds from when it has sent the
+  marks, for the HTTP connections it is reading to finish and for each listener
+  to say it has written down everything that reached it (the test sends each
+  listener a mark of its own, which the listener meets only after everything
+  that came before it). If they do not settle, the run stops there: the try in
+  hand keeps its trouble and every way out not yet tried fails as not tried.
+  Anything at all from the app's page, under any name, by either address and at
+  any listener, or any mention of a try's names or a resolver event for its
+  host in its log, fails the test. The controls for `location.href`, both link
+  targets, a refresh, `window.open`, a form, both WebRTC routes, a preconnect
+  to an address, and both name lookups must each show, or the test fails. For
+  the others, a control that did not show gives "not shown either way" only
+  when both tries otherwise finished and nothing came from the app's page. A
+  wait that runs out, or a Chrome that ends by itself or cannot be told to be
+  running, is a failure of its own. The verdict is drawn by plain functions,
+  tested with made-up records in every run. When it is asked for, the test
+  starts a real Chrome many times to run pages, each time in a fresh profile,
+  and Chrome then makes requests of its own to its maker (updates to its own
+  components), which the test neither uses nor stops. On macOS a start of
+  Chrome also rewrites two things of Chrome's own outside the test's directory,
+  as any start of Chrome there does, and the test neither redirects nor removes
+  them: Google's RLZ store (`~/Library/Application
+  Support/Google/RLZ/RlzStore.plist`) and the graphics shader cache macOS keeps
+  for Chrome's helper (in the user's cache folder, under
+  `com.google.Chrome.helper`). Seen on one Mac with Chrome 158. The
+  real-browser test has not been run on Linux. The places it looks for Chrome
+  there are a convenience; what Chrome or its launcher writes there has not
+  been measured, beyond giving the launcher a data directory of the test's own.
+- The check, in a real browser, both ways (`runtime/tests/browser.rs`, only
+  with `SHIP_REQUIRE_CHROME=1`, one Chrome at a time with the test above):
+  Chrome reaches a ship of its own through a forwarder of the test's own. Each
+  request the forwarder passes on keeps its head and its `Host` as they came,
+  so the ship builds the origins Chrome used. The forwarder is the test's own
+  scaffolding, built for its two peers, the Chrome and the server the test
+  started. The forwarder listens on the IPv4 loopback address, and on the IPv6
+  one where there is one. It remembers the requests whose heads it read whole,
+  stamped when the head was whole, drops a request that is not whole or is too
+  large, and notes an answer that was not whole as not delivered. A message is
+  whole only when it names no `Transfer-Encoding`, its head ends within its
+  limit and its body is exactly as long as it says. It has a fixed crew of 16
+  workers fed by a queue of 16, and one limit: everything on a connection, the
+  making of its connection to the ship included, ends within 8 seconds of its
+  acceptance. A full queue, a 257th request, or a worker's panic fails the
+  case. Stopping joins every worker, on the ordinary path and on unwinding. On
+  the ordinary path the case also fails if stopping took more than ten seconds.
+  Unit tests hold its reading of messages, its stamps, the judgment of the case
+  below, and its stopping by either path while a worker is held, without a
+  browser. Passing each answer on as it came, to a ship that refuses where the
+  check is not passed, and holding back the answer to the last step for 1.5
+  seconds: `enter`, the script, `in/fetch`, `in/frame`, `in/fetch?v=sealed` and
+  then `open` must arrive in that order, by the stamps of their heads, every
+  head for `open` seen (exactly one) only after that held answer was delivered,
+  neither `out` address at any time, and the ship must then hold a session for
+  the probe. Taking `Connection-Allowlist` off every answer: `out/fetch` and
+  `out/frame` must arrive, then `in/fetch?v=unsealed`, whose whole answer (200,
+  `in`) must be passed back, and no `open` in the 3 seconds after that, and the
+  ship must hold no session for the probe. What the check page shows is not
+  read there.
 
 The load test (`runtime/src/bin/loadtest.rs`) takes `--ships` (500),
 `--active` (50), `--events` (20,000), `--threads` (8), `--max-awake` (64),
@@ -7799,12 +8053,13 @@ These are stated in the source.
 - The page policy restricts scripts, styles, images, fonts, frames, fetches and
   forms by CSP source matching, disables workers, and asks the browser to block
   WebRTC. On a page served over plain HTTP, source matching also permits
-  requests to the same host name over HTTPS. With every page the ship also
-  sends `Connection-Allowlist: (response-origin)`. A browser that enforces it
-  lets the page open connections of any kind to its own address only: it cannot
-  send the browser to another address (by script, link, refresh or a new
-  window), reach a STUN server or a peer address it names over WebRTC, or have
-  the browser connect to or look up another host ahead of time. Chrome 158
+  requests to the same host name over HTTPS. With every page an app supplies
+  the ship also sends `Connection-Allowlist: (response-origin)`. A browser that
+  enforces it lets the page open connections of any kind to its own address
+  only: it cannot send the browser to another address (by script, link,
+  refresh or a new window), reach a STUN server or a peer address it names
+  over WebRTC, or have the browser connect to or look up another host ahead of
+  time. Chrome 158
   enforced it in every case tried, with no special settings, and Brave 158 did
   for WebRTC. Firefox and Safari were not tried, and by their own trackers do
   not have it.
@@ -7814,31 +8069,81 @@ These are stated in the source.
   the name of, another host ahead of time (`preconnect`, `dns-prefetch`), which
   CSP does not cover. All three were seen in Chrome 158 with the header taken
   away. The third was true of app pages from the start and was not said until
-  now. The ship cannot tell which kind of browser it is talking to.
+  now. Nothing in a request says which kind of browser sent it, and the draft
+  gives script no way to ask whether the header is enforced, so the ship's
+  check page finds out by trying, each time a page is opened (below).
 - The header is a draft standard: its form may change, and a later Chrome may
   stop honouring this one, which the real-browser test, run only when asked
   for, is there to notice. It does not address timing or other side channels,
   what the user does with the browser's own controls, or another program on the
   device that the page hands an address to (`mailto:` and the like, which the
-  browser asks about). A page cannot link to anywhere but its own address where
-  it is enforced, the ship's own page included: use the browser's own back or
-  the ship's tab. The full set of cases was tried only in headless Chrome 158
-  on one Mac, over plain HTTP on `.localhost`. When it is asked for, the test
-  starts a real Chrome many times to run pages, each time in a fresh profile,
-  and Chrome then makes requests of its own to its maker (updates to its own
-  components), which the test neither uses nor stops. Each Chrome that runs a
-  page gets a fresh profile. Every Chrome the test starts, the one asked only
-  for its version included, is given the same temporary directory, crash-report
-  directory and (for Linux) data directory, all inside the test's own directory
-  and removed with it. On macOS a start of Chrome also rewrites two things of
-  Chrome's own outside the test's directory, as any start of Chrome there does,
-  and the test neither redirects nor removes them: Google's RLZ store
-  (`~/Library/Application Support/Google/RLZ/RlzStore.plist`) and the graphics
-  shader cache macOS keeps for Chrome's helper (in the user's cache folder,
-  under `com.google.Chrome.helper`). Seen on one Mac with Chrome 158. The
+  browser asks about). A page an app supplies cannot link to anywhere but its
+  own address where it is enforced, the ship's own page included: use the
+  browser's own back or the ship's tab (the ship's own check page and refused
+  page name the ship's front page, and do link back). The full set of cases was
+  tried only in headless Chrome 158 on one Mac, over plain HTTP on
+  `.localhost`. When it is asked for, the test starts a real Chrome many times
+  to run pages, each time in a fresh profile, and Chrome then makes requests of
+  its own to its maker (updates to its own components), which the test neither
+  uses nor stops. Each Chrome that runs a page gets a fresh profile. Every
+  Chrome the test starts, the one asked only for its version included, is given
+  the same temporary directory, crash-report directory and (for Linux) data
+  directory, all inside the test's own directory and removed with it. On macOS
+  a start of Chrome also rewrites two things of Chrome's own outside the test's
+  directory, as any start of Chrome there does, and the test neither redirects
+  nor removes them: Google's RLZ store (`~/Library/Application
+  Support/Google/RLZ/RlzStore.plist`) and the graphics shader cache macOS keeps
+  for Chrome's helper (in the user's cache folder, under
+  `com.google.Chrome.helper`). Seen on one Mac with Chrome 158. The
   real-browser test has not been run on Linux. The places it looks for Chrome
   there are a convenience; what Chrome or its launcher writes there has not
   been measured, beyond giving the launcher a data directory of the test's own.
+- The check sees whether the fetch of the unnamed address is refused and the
+  unnamed frame's document cannot be read, while the named ones answer.
+  Something else that refuses just those (a filter, a failure of the
+  connection at that moment) would look the same. The check is of the browser:
+  it cannot tell if something between the ship and the browser takes the
+  header off the app's page alone. That a browser that passes also refuses a
+  move of the whole window, WebRTC and connections ahead of time is shown for
+  Chrome 158 by the real-browser test, and is taken on trust for any other
+  browser that passes. No browser but Chromium's has the header at all today.
+- WebRTC is not part of the check: that a page cannot reach a peer can only be
+  had by waiting for a candidate that never comes, which would slow every
+  open and still prove nothing in a browser that offers no local candidate.
+- The check is the browser's word about itself, carried by the ship's own
+  script. It informs the owner; it is not a control against the owner, who can
+  send `sealed=1` by hand.
+- It is made when a page is opened, not on every visit. A session opened
+  before the check was built, or brought in by an import, or kept for months
+  in a browser that later stops enforcing the header, is not checked again.
+  Ending an app's sessions from the ship's page makes the next open check.
+- That every answer at an app's address carries an allowlist is held by tests
+  of the header's presence and value. No browser test shows what a missing one
+  would have let a document there do.
+- With the header taken away, Chrome 158 and Brave 158 reached both unnamed
+  addresses (plain HTTP on `.localhost`). The browser test sees Chrome 158 ask
+  for `?v=unsealed` through a forwarder that removes the header; it does not
+  read the words shown. Looked at once by hand: in a real window of Chromium
+  156 the guestbook opened by itself, with the requests in the order the check
+  makes them, and the refused page's link went back to the ship; in Chrome 158
+  the check page showed the "does not" words when the header was missing,
+  "Checking this browser." and then, after a second, the "could not check"
+  words when its script was missing, and the words at once with animations off.
+  Neither Safari nor Firefox was tried. The draft asks whether lists should be
+  kept to secure schemes. If a later Chrome ignores the list on plain HTTP, and
+  either unnamed address is reached as in the trial, the check warns the owner.
+  Another filter or a failure of the connection can still give a pass.
+- With the header taken off every answer, both unnamed requests went through
+  in the trial. Another failure or filter can still give what the script
+  accepts. Something that removes the header from the app's page alone is not
+  seen (above).
+- Whoever holds a pass can use it from another browser. The session is the
+  device's that got the code, and the browser that receives the cookie may not
+  have run the check.
+- If the button is pressed before the script has started, and the script then
+  starts and passes before the browser has left the page, the script sends the
+  form a second time. If the first exchange was committed, the second is
+  refused, and the browser may be left showing the refused page.
 - On a shared registrable domain such as `example.net`, sibling apps can crowd
   out plain cookies. This includes a pre-upgrade ship cookie until the browser
   signs in again. Host-prefixed cookies prevent same-name shadowing of new
@@ -7875,10 +8180,10 @@ These are stated in the source.
   first module with a page installed on it: the three tables for pages. A ship
   that has never had a page pays nothing for these tables. Removing the last
   page leaves them in place.
-- The ship's own page lists at most 64 apps. At most 512 page codes wait on a
-  ship and at most 1,024 page sessions are held; past those the oldest go
-  first. A page's cookie is kept a year, and its session lasts until it is
-  ended (its device signed out among the ways) or pushed out.
+- The ship's own page lists at most 64 apps. Page codes and passes together, at
+  most 512 wait on a ship, and at most 1,024 page sessions are held; past those
+  the oldest go first. A page's cookie is kept a year, and its session lasts
+  until it is ended (its device signed out among the ways) or pushed out.
 - Pages were tried by hand in one browser, a built-in Chromium pane, under
   `.localhost` (the build before this one): registering a service worker was
   refused by that browser as a breach of the policy, and an ordinary worker did

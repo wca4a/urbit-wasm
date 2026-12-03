@@ -43,12 +43,13 @@ use runtime::replica::{Replica, ReplicaConfig, Restored, TroubleWatch};
 use runtime::net::{Directory, NetConfig, Network};
 use runtime::pretend::PretendIds;
 use runtime::relay::RelayBounds;
-use runtime::server::{Server, ServerConfig};
+use runtime::server::{Server, ServerConfig, Unsealed};
 use runtime::urbit_id::ob;
 use runtime::{parse_size, Config, Error, Manifest, Provide, Runtime, StorageKey};
 
 const USAGE: &str = "usage: serve --dir <data directory> [--addr 127.0.0.1:8080] [--host-suffix .example.net]
-             [--storage-key-file <file>] [--secure-cookies] [--access-code <ship>] [--signin-link <ship>]
+             [--storage-key-file <file>] [--secure-cookies] [--unsealed-pages <warn | refuse>]
+             [--access-code <ship>] [--signin-link <ship>]
              [--demo [--kernel <kernel.wasm>] [--counter <counter.wasm>]]
              [--sleep-after <seconds>] [--max-file-bytes <size>] [--max-cache-bytes <size>]
              [--ethereum <url> [--roller <url> | --azimuth-copy <file>] | --pretend-ids <file>]
@@ -68,6 +69,12 @@ const USAGE: &str = "usage: serve --dir <data directory> [--addr 127.0.0.1:8080]
                          the key the ships' files are encrypted under, as 64 hexadecimal digits,
                          kept somewhere other than the data directory. Without it the key is
                          made and kept in the data directory, as storage.key
+  --unsealed-pages <warn | refuse>
+                         what the ship's check page does, before an app's page opens, in a
+                         browser that does not show it holds the page to its own address: warn
+                         says so and offers \"Open anyway\"; refuse says so and does not open the
+                         page. warn if not given. The check is the browser's own word about
+                         itself, which the ship cannot confirm
   --access-code <ship>   give the ship a new reusable access code and print it
   --signin-link <ship>   print a one-time sign-in link for the ship, good for ten minutes
   --demo                 make a ship ~zod with the counter agent, if there is none, and print
@@ -440,6 +447,7 @@ fn watch_network(network: Weak<Network>, dir: PathBuf) {
 fn main() {
     let (mut dir, mut addr, mut host_suffix) = (None, "127.0.0.1:8080".to_string(), None);
     let (mut secure_cookies, mut demo) = (false, false);
+    let mut unsealed_pages = Unsealed::Warn;
     let mut storage_key_file = None;
     let (mut access_codes, mut signin_links) = (Vec::new(), Vec::new());
     let (mut ethereum, mut roller, mut net, mut peers, mut keyfile, mut lookups) = (None, None, None, Vec::new(), None, Vec::new());
@@ -466,6 +474,14 @@ fn main() {
             "--host-suffix" => host_suffix = Some(value()),
             "--storage-key-file" => storage_key_file = Some(PathBuf::from(value())),
             "--secure-cookies" => secure_cookies = true,
+            "--unsealed-pages" => {
+                let written = value();
+                unsealed_pages = match written.as_str() {
+                    "warn" => Unsealed::Warn,
+                    "refuse" => Unsealed::Refuse,
+                    _ => fail(&format!("--unsealed-pages {written}: not warn or refuse")),
+                };
+            }
             "--demo" => demo = true,
             "--access-code" => access_codes.push(value()),
             "--signin-link" => signin_links.push(value()),
@@ -778,7 +794,7 @@ fn main() {
         network
     });
 
-    let cfg = ServerConfig { addr, ship_host_suffix: host_suffix, secure_cookies, ..ServerConfig::default() };
+    let cfg = ServerConfig { addr, ship_host_suffix: host_suffix, secure_cookies, unsealed_pages, ..ServerConfig::default() };
     let server = Server::start(runtime.clone(), cfg).unwrap_or_else(|e| fail(&format!("cannot listen: {e}")));
     let base = format!("http://{}", server.addr());
     println!("{}", said::serving(&dir.display().to_string(), server.addr()));

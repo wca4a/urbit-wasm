@@ -37,6 +37,13 @@ fn fast() -> Config {
     Config { durability: Durability::Normal, ..Config::default() }
 }
 
+/// A session of `agent`'s page from `code`, as the server makes one: the code traded for a pass
+/// (`page_enter`), and the pass for a session (`page_open`). `None` when either is refused.
+fn session(rt: &Runtime, agent: &str, code: &str) -> Option<String> {
+    let pass = rt.page_enter("~zod", agent, code).unwrap()?;
+    rt.page_open("~zod", agent, &pass).unwrap()
+}
+
 fn book_manifest() -> Manifest {
     Manifest {
         provides: vec![Provide { interface: "guestbook".into(), public: false, remote: true, asked: true }, Provide { interface: "visits".into(), public: false, remote: false, asked: false }],
@@ -56,7 +63,7 @@ fn ship(dir: &TempDir) -> (Runtime, VerifyingKey, u64, String) {
     let code = rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
     let (_, device) = rt.sign_in_once("~zod", &code, "a browser").unwrap();
     let codes = rt.page_codes("~zod", device.id, &["book".to_string(), "book".to_string()]).unwrap();
-    let token = rt.page_enter("~zod", "book", codes[0].as_deref().unwrap()).unwrap().unwrap();
+    let token = session(&rt, "book", codes[0].as_deref().unwrap()).unwrap();
     let key = VerifyingKey::from_bytes(&rt.public_key("~zod").unwrap()).unwrap();
     (rt, key, device.id, token)
 }
@@ -134,7 +141,8 @@ fn a_ship_with_no_page_stays_13_and_pays_nothing_for_pages() {
     assert!(rt.page_agents("~zod").unwrap().is_empty());
     assert!(rt.page_sessions("~zod").unwrap().is_empty());
     assert_eq!(rt.page_codes_waiting("~zod").unwrap(), 0);
-    assert!(rt.page_enter("~zod", "book", &"0".repeat(32)).unwrap().is_none(), "no session from a made-up code");
+    assert!(rt.page_enter("~zod", "book", &"0".repeat(32)).unwrap().is_none(), "no pass from a made-up code");
+    assert!(rt.page_open("~zod", "book", &"0".repeat(32)).unwrap().is_none(), "no session from a made-up pass");
     assert_eq!(rt.page_session("~zod", "book", "token").unwrap(), None);
     assert!(!rt.page_leave("~zod", "book", "token").unwrap());
     assert_eq!(rt.page_end("~zod", "book").unwrap(), 0);
@@ -251,6 +259,10 @@ fn contents(rt: &Runtime, dir: &TempDir, change: impl FnOnce(&rusqlite::Connecti
 fn an_import_carries_page_sessions_and_listed_apps_as_it_carries_devices_and_not_codes() {
     let dir = TempDir::new("import");
     let (rt, key, device, _) = ship(&dir);
+    // A pass waiting too, beside the code `ship` left: both are discarded by the import.
+    let code = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
+    assert!(rt.page_enter("~zod", "book", &code).unwrap().is_some());
+    assert_eq!(rt.page_codes_waiting("~zod").unwrap(), 2);
     asleep(&rt);
     let scratch = TempDir::new("import-scratch");
     let conn = import(&rt, &scratch, &key, contents(&rt, &scratch, |_| {})).unwrap();
@@ -456,29 +468,110 @@ fn a_redemption_that_fails_part_way_keeps_its_code_and_two_at_once_make_one_sess
     let sessions = |rt: &Runtime| rt.page_sessions("~zod").unwrap().len();
     let code = fresh(&rt);
     let (before, waiting) = (sessions(&rt), rt.page_codes_waiting("~zod").unwrap());
-    // The database itself refuses the session's row (a trigger put in the file for this test),
-    // after the code was taken in the same transaction: the whole of it is undone.
+    // The database itself refuses the pass's row (a trigger put in the file for this test), after
+    // the code was taken in the same transaction: the whole of it is undone.
+    asleep(&rt);
+    opened(&rt, None).execute_batch("CREATE TRIGGER no_pass BEFORE INSERT ON page_codes BEGIN SELECT RAISE(ABORT, 'a pass write made to fail'); END;").unwrap();
+    assert!(rt.page_enter("~zod", "book", &code).is_err(), "the pass's write failed");
+    assert_eq!((sessions(&rt), rt.page_codes_waiting("~zod").unwrap()), (before, waiting));
+    asleep(&rt);
+    opened(&rt, None).execute_batch("DROP TRIGGER no_pass;").unwrap();
+    // With the fault gone, the same code is still good, once, and makes a pass and no session.
+    let pass = rt.page_enter("~zod", "book", &code).unwrap().expect("the code makes a pass after the fault");
+    assert!(rt.page_enter("~zod", "book", &code).unwrap().is_none(), "the code is used up");
+    assert_eq!((sessions(&rt), rt.page_codes_waiting("~zod").unwrap()), (before, waiting), "the code's row gone, the pass's in its place");
+    // The database refuses the session's row, after the pass was taken: undone whole.
     asleep(&rt);
     opened(&rt, None).execute_batch("CREATE TRIGGER no_session BEFORE INSERT ON page_sessions BEGIN SELECT RAISE(ABORT, 'a session write made to fail'); END;").unwrap();
-    assert!(rt.page_enter("~zod", "book", &code).is_err(), "the session's write failed");
+    assert!(rt.page_open("~zod", "book", &pass).is_err(), "the session's write failed");
     assert_eq!((sessions(&rt), rt.page_codes_waiting("~zod").unwrap()), (before, waiting));
-    // With the fault gone, the same code is still good, once.
+    // With the fault gone, the same pass is still good, once.
     asleep(&rt);
     opened(&rt, None).execute_batch("DROP TRIGGER no_session;").unwrap();
-    assert!(rt.page_enter("~zod", "book", &code).unwrap().is_some(), "the code opens the page after the fault");
-    assert!(rt.page_enter("~zod", "book", &code).unwrap().is_none(), "the code is used up");
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_some(), "the pass opens the page after the fault");
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_none(), "the pass is used up");
     assert_eq!(sessions(&rt), before + 1);
-    // One code offered by many at once: exactly one session.
+    // One code offered by many at once: exactly one pass; and that pass offered by many at once:
+    // exactly one session.
     for _ in 0..5 {
         let code = fresh(&rt);
         let before = sessions(&rt);
+        let passes: Vec<Option<String>> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8).map(|_| scope.spawn(|| rt.page_enter("~zod", "book", &code).unwrap())).collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let passes: Vec<String> = passes.into_iter().flatten().collect();
+        assert_eq!(passes.len(), 1);
+        assert_eq!(sessions(&rt), before);
         let made: Vec<bool> = std::thread::scope(|scope| {
-            let runs: Vec<_> = (0..8).map(|_| scope.spawn(|| rt.page_enter("~zod", "book", &code).unwrap().is_some())).collect();
+            let runs: Vec<_> = (0..8).map(|_| scope.spawn(|| rt.page_open("~zod", "book", &passes[0]).unwrap().is_some())).collect();
             runs.into_iter().map(|run| run.join().unwrap()).collect()
         });
         assert_eq!(made.iter().filter(|made| **made).count(), 1);
         assert_eq!(sessions(&rt), before + 1);
     }
+}
+
+#[test]
+fn a_pass_is_kept_as_a_code_is_under_its_own_label_for_ten_minutes() {
+    let dir = TempDir::new("pass");
+    let (rt, _, device, _) = ship(&dir);
+    asleep(&rt);
+    opened(&rt, None).execute("DELETE FROM page_codes", []).unwrap();
+    let code = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
+    let start = store::now_ms();
+    let pass = rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    let end = store::now_ms();
+    // 128 random bits, as a code is; kept as one row of `page_codes`, its hash alone, for book and
+    // the code's device, until ten minutes from its making.
+    assert!(pass.len() == 32 && pass.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "a pass is 32 small hexadecimal digits");
+    assert_ne!(pass, code);
+    asleep(&rt);
+    let rows: Vec<(Vec<u8>, String, i64, i64)> = opened(&rt, None)
+        .prepare("SELECT code_hash, agent, device, expires_ms FROM page_codes")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let (hash, agent, of, expires) = &rows[0];
+    assert_eq!((agent.as_str(), *of as u64), ("book", device));
+    assert_eq!(hash.as_slice(), crate::secret_hash(b"ship.v1.page-pass\n", &pass).as_slice());
+    assert_ne!(hash.as_slice(), crate::secret_hash(b"ship.v1.page-code\n", &pass).as_slice());
+    assert_eq!(super::PASS_MILLIS, 600_000);
+    assert!(*expires as u64 >= start + super::PASS_MILLIS && *expires as u64 <= end + super::PASS_MILLIS, "{expires} {start} {end}");
+    // A pass presented as a code makes no pass, and a code presented as a pass opens nothing; each
+    // stays good for what it is.
+    let another = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
+    assert!(rt.page_enter("~zod", "book", &pass).unwrap().is_none(), "a pass is no code");
+    assert!(rt.page_open("~zod", "book", &another).unwrap().is_none(), "a code is no pass");
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_some(), "the pass still opens the page");
+    assert!(session(&rt, "book", &another).is_some(), "the code still makes a pass that opens the page");
+    // For its own agent only, and used up by trying another's.
+    let code = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
+    let pass = rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    assert!(rt.page_open("~zod", "other", &pass).unwrap().is_none(), "book's pass does not open other");
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_none(), "the pass is used up by trying");
+    // Its device signed out between its making and its use: it opens nothing.
+    let signin = rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
+    let (_, second) = rt.sign_in_once("~zod", &signin, "second").unwrap();
+    let code = rt.page_codes("~zod", second.id, &["book".to_string()]).unwrap().remove(0).unwrap();
+    let pass = rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    assert!(rt.revoke_device("~zod", second.id).unwrap());
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_none(), "no session once the device is signed out");
+    // Out of its ten minutes: the row's time put back, it opens nothing.
+    let code = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
+    let pass = rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    asleep(&rt);
+    let hash = crate::secret_hash(b"ship.v1.page-pass\n", &pass);
+    opened(&rt, None).execute("UPDATE page_codes SET expires_ms = 1 WHERE code_hash = ?1", [&hash[..]]).unwrap();
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_none(), "no session once its ten minutes are up");
+    // Ending the app's sessions from the ship's page drops its waiting passes too.
+    let code = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
+    let pass = rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    rt.page_end("~zod", "book").unwrap();
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_none(), "no session from a pass made before the end");
 }
 
 #[test]
@@ -528,11 +621,14 @@ fn codes_are_made_and_taken_only_for_a_listed_agent_and_a_signed_in_device() {
     // A device that is not signed in gets no code, and none is kept.
     assert!(rt.page_codes("~zod", device + 1000, &book()).unwrap()[0].is_none(), "no code for a device not signed in");
     assert_eq!(rt.page_codes_waiting("~zod").unwrap(), waiting);
-    // A code made while the agent is listed opens nothing once it is not, and no more are made.
+    // A code made while the agent is listed opens nothing once it is not, nor does a pass made
+    // from another, and no more are made.
     let code = rt.page_codes("~zod", device, &book()).unwrap().remove(0).unwrap();
+    let pass = rt.page_enter("~zod", "book", &rt.page_codes("~zod", device, &book()).unwrap().remove(0).unwrap()).unwrap().unwrap();
     asleep(&rt);
     opened(&rt, None).execute("DELETE FROM page_agents WHERE agent = 'book'", []).unwrap();
-    assert!(rt.page_enter("~zod", "book", &code).unwrap().is_none(), "no session once the agent is not listed");
+    assert!(rt.page_enter("~zod", "book", &code).unwrap().is_none(), "no pass once the agent is not listed");
+    assert!(rt.page_open("~zod", "book", &pass).unwrap().is_none(), "no session once the agent is not listed");
     assert!(rt.page_codes("~zod", device, &book()).unwrap()[0].is_none(), "no code once the agent is not listed");
 }
 
@@ -580,7 +676,7 @@ fn a_session_brought_in_for_an_agent_not_installed_opens_nothing_once_it_is_inst
     assert_eq!(second.page_sessions("~zod").unwrap().iter().filter(|(agent, _, _)| agent == "book").count(), 1);
     // A page-to-page replacement keeps the sessions it has.
     let code = second.page_codes("~zod", device, &["ghost".to_string()]).unwrap().remove(0).unwrap();
-    assert!(second.page_enter("~zod", "ghost", &code).unwrap().is_some(), "a session of the installed page");
+    assert!(session(&second, "ghost", &code).is_some(), "a session of the installed page");
     second.install("~zod", "ghost", &second.add_module(&wasm("guestbook")).unwrap(), &book_manifest()).unwrap();
     assert_eq!(ghosts(&second), 1);
     // A page after a module without one clears them again.
@@ -751,7 +847,7 @@ fn a_listing_whose_module_cannot_be_read_stays_when_another_app_is_installed() {
     // Its bytes back, book is listed and its code still opens it.
     std::fs::rename(&kept, &blob).unwrap();
     assert_eq!(second.page_agents("~zod").unwrap(), ["book", "fresh"]);
-    assert!(second.page_enter("~zod", "book", &code).unwrap().is_some(), "book's code opens it");
+    assert!(session(&second, "book", &code).is_some(), "book's code opens it");
 }
 
 #[test]
@@ -778,7 +874,7 @@ fn credentials_are_cleared_when_the_replaced_modules_page_cannot_be_established(
     // holds of that verified module: a live session and an unused code, the old module's file
     // moved aside without starting again, and a module of its own put in its place.
     let code = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
-    let token = rt.page_enter("~zod", "book", &code).unwrap().expect("a session of the new page");
+    let token = session(&rt, "book", &code).expect("a session of the new page");
     let unused = rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
     let aside = dir.0.join("other.wasm.away");
     std::fs::rename(rt.inner.blob_path(&other), &aside).unwrap();
@@ -786,7 +882,7 @@ fn credentials_are_cleared_when_the_replaced_modules_page_cannot_be_established(
     assert_ne!(third, other);
     rt.install("~zod", "book", &third, &counter_manifest()).unwrap();
     assert_eq!(rt.page_session("~zod", "book", &token).unwrap(), Some(device));
-    assert!(rt.page_enter("~zod", "book", &unused).unwrap().is_some(), "the unused code still opens the page");
+    assert!(session(&rt, "book", &unused).is_some(), "the unused code still opens the page");
     std::fs::rename(&aside, rt.inner.blob_path(&other)).unwrap();
 }
 
@@ -916,7 +1012,7 @@ fn a_kernels_denial_for_another_reason_is_not_proof_an_agent_is_gone() {
     kernel_to(&second, &bundled);
     assert!(second.page_listing("~zod").unwrap().contains(&("book".to_string(), super::Listed::Open)));
     assert_eq!(second.page_session("~zod", "book", &token).unwrap(), Some(device));
-    assert!(second.page_enter("~zod", "book", &code).unwrap().is_some(), "book's code opens it");
+    assert!(session(&second, "book", &code).is_some(), "book's code opens it");
     drop(second);
     drop(elsewhere);
 }

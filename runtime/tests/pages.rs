@@ -147,9 +147,30 @@ fn small_page(words: &str) -> Vec<u8> {
 /// either shows.
 const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
 const APP_API_POLICY: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
-/// The connection allowlist every answer with the page policy carries, and no other.
+/// The usual connection allowlist of answers at an app's address, other than the check page and the
+/// refused page.
 const PAGE_ALLOWLIST: &str = "(response-origin)";
 const SHIP_PAGE_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+/// The policy of the server's own words at an app's address (the refused page).
+const APP_WORDS_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+/// The policy of the two documents the check page frames.
+const CHECK_FRAME_POLICY: &str = "default-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+
+/// The check page's policy at the app whose origin is `app`, written out here apart from the
+/// server's.
+fn check_policy(app: &str) -> String {
+    format!("default-src 'none'; script-src {app}/_ship/check/in/check.js; connect-src 'self'; frame-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+}
+
+/// The check page's allowlist at the app whose origin is `app`, on the ship whose origin is `ship`.
+fn check_allowlist(app: &str, ship: &str) -> String {
+    format!("(\"{app}/_ship/check/in/*\" \"{ship}/\")")
+}
+
+/// The refused page's allowlist, on the ship whose origin is `ship`.
+fn refused_allowlist(ship: &str) -> String {
+    format!("(\"{ship}/\")")
+}
 
 /// An answer: its status, its headers (names in lower case), and its body.
 #[derive(Debug, Clone, PartialEq)]
@@ -197,6 +218,17 @@ fn http(port: u16, host: Option<&str>, method: &str, path: &str, headers: &[(&st
 /// two addresses are two sites (as under `.localhost`).
 const FROM_SHIP: [(&str, &str); 5] = [
     ("Sec-Fetch-Site", "cross-site"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Sec-Fetch-Dest", "document"),
+    ("Origin", "null"),
+    ("Content-Type", "application/x-www-form-urlencoded"),
+];
+
+/// What a browser sends with the form on the check page, at the app's own address: the page says
+/// `Referrer-Policy: no-referrer`, so `Origin` is `null`, and `Sec-Fetch-Site` says it is the app's
+/// own.
+const FROM_CHECK: [(&str, &str); 5] = [
+    ("Sec-Fetch-Site", "same-origin"),
     ("Sec-Fetch-Mode", "navigate"),
     ("Sec-Fetch-Dest", "document"),
     ("Origin", "null"),
@@ -274,10 +306,25 @@ impl Site {
         self.at(&format!("{agent}-0-zod"), "POST", "/_ship/enter", &FROM_SHIP, format!("code={code}").as_bytes())
     }
 
-    /// Open `agent`'s page from the ship's own page, as a browser does, and return the session's
-    /// token from the cookie set.
-    fn open(&self, agent: &str) -> String {
+    /// The check page's form sent to `agent`'s address, with this body.
+    fn send_open(&self, agent: &str, body: &str) -> Answer {
+        self.at(&format!("{agent}-0-zod"), "POST", "/_ship/check/in/open", &FROM_CHECK, body.as_bytes())
+    }
+
+    /// The pass the check page holds after the form on the ship's own page is sent to `agent`'s
+    /// address with a fresh code.
+    fn pass(&self, agent: &str) -> String {
         let answer = self.enter(agent, &self.code(agent));
+        assert_eq!(answer.status, 200, "{}", hide(&answer.text()));
+        assert!(cookie_token(&answer).is_none(), "the check page set a cookie");
+        pass_in(&answer.text())
+    }
+
+    /// Open `agent`'s page from the ship's own page, as a browser does, through the check page
+    /// (sent on with `sealed=1`, as its script does where the check passes), and return the
+    /// session's token from the cookie set.
+    fn open(&self, agent: &str) -> String {
+        let answer = self.send_open(agent, &format!("pass={}&sealed=1", self.pass(agent)));
         assert_eq!(answer.status, 200, "{}", hide(&answer.text()));
         cookie_token(&answer).expect("a session cookie")
     }
@@ -349,6 +396,26 @@ fn code_in(html: &str, action: &str) -> String {
     let form = format!("action=\"{action}\"><input type=\"hidden\" name=\"code\" value=\"");
     let at = html.find(&form).unwrap_or_else(|| panic!("no form for {action} in {}", hide(html))) + form.len();
     html[at..at + 32].to_string()
+}
+
+/// The value of the hidden `pass` field of the check page's form.
+fn pass_in(html: &str) -> String {
+    let field = "<input type=\"hidden\" name=\"pass\" value=\"";
+    let at = html.find(field).unwrap_or_else(|| panic!("no pass in {}", hide(html))) + field.len();
+    html[at..at + 32].to_string()
+}
+
+/// A session of `agent`'s page on `ship` from `code`, as the server makes one: the code traded for
+/// a pass, and the pass for a session.
+fn session_of(rt: &Runtime, ship: &str, agent: &str, code: &str) -> String {
+    let pass = rt.page_enter(ship, agent, code).unwrap().expect("a pass");
+    rt.page_open(ship, agent, &pass).unwrap().expect("a session")
+}
+
+/// The check page's form sent with `pass` (and `sealed=1`) to the server at `port` for `host`, and
+/// the session's token from the cookie set.
+fn open_at(port: u16, host: &str, pass: &str) -> Option<String> {
+    cookie_token(&http(port, Some(host), "POST", "/_ship/check/in/open", &FROM_CHECK, format!("pass={pass}&sealed=1").as_bytes()))
 }
 
 /// The token a `Set-Cookie: ship_page=...` (or `__Host-ship_page=...`) holds, if the answer sets
@@ -528,7 +595,7 @@ fn host_names_are_matched_exactly_and_without_regard_to_case() {
     let code = site.rt.new_signin_code("sampel--palnet", Duration::from_secs(60)).unwrap();
     let (_, device) = site.rt.sign_in_once("sampel--palnet", &code, "b").unwrap();
     let codes = issued(&site.rt, "sampel--palnet", device.id, &["book"]);
-    let token = site.rt.page_enter("sampel--palnet", "book", &codes[0]).unwrap().unwrap();
+    let token = session_of(&site.rt, "sampel--palnet", "book", &codes[0]);
     let answer = http(port, Some(&format!("book-0-sampel--palnet.localhost:{port}")), "GET", "/", &[("Cookie", &format!("ship_page={token}"))], b"");
     assert_eq!((answer.status, answer.body), (200, index_html()));
 }
@@ -579,11 +646,18 @@ fn the_ships_own_page_lists_its_apps_and_opens_one_with_a_code() {
     assert_eq!(home.header("referrer-policy"), Some("same-origin"));
     assert!(!html.contains("<script"), "{}", hide(&html));
     assert_eq!(site.rt.page_codes_waiting("~zod").unwrap(), 2);
-    // The form sent: a page at the app's own address that sets the session's cookie, for that
-    // address alone and kept as long as the ship's own, and goes on to the page by itself.
+    // The form sent: the ship's check page at the app's own address, holding a pass and setting no
+    // cookie (see the check page's own test).
     let code = code_in(&html, &format!("{}/_ship/enter", site.origin("book-0-zod")));
     let entered = site.enter("book", &code);
     assert_eq!((entered.status, entered.header("location"), entered.header("content-type")), (200, None, Some("text/html; charset=utf-8")));
+    assert!(entered.header("set-cookie").is_none(), "the check page set a cookie");
+    assert!(site.rt.page_sessions("~zod").unwrap().is_empty());
+    // Its form sent on: a page at the app's own address that sets the session's cookie, for that
+    // address alone and kept as long as the ship's own, and goes on to the page by itself.
+    let opened = site.send_open("book", &format!("pass={}&sealed=1", pass_in(&entered.text())));
+    assert_eq!((opened.status, opened.header("location"), opened.header("content-type")), (200, None, Some("text/html; charset=utf-8")));
+    let entered = opened;
     let arrival = entered.text();
     assert!(arrival.contains("<meta http-equiv=\"refresh\" content=\"0; url=/\">") && arrival.contains("<a href=\"/\">Open the page</a>"), "{}", hide(&arrival));
     assert!(!arrival.contains("<script") && !arrival.contains('\u{2014}'), "{}", hide(&arrival));
@@ -602,7 +676,11 @@ fn the_ships_own_page_lists_its_apps_and_opens_one_with_a_code() {
     let port = secure.addr().port();
     let home = http(port, Some(&format!("zod.localhost:{port}")), "GET", "/", &[("Cookie", &site.ship_cookie())], b"");
     let code = code_in(&home.text(), &format!("https://book-0-zod.localhost:{port}/_ship/enter"));
-    let entered = http(port, Some(&format!("book-0-zod.localhost:{port}")), "POST", "/_ship/enter", &FROM_SHIP, format!("code={code}").as_bytes());
+    let checked = http(port, Some(&format!("book-0-zod.localhost:{port}")), "POST", "/_ship/enter", &FROM_SHIP, format!("code={code}").as_bytes());
+    assert_eq!(checked.status, 200, "{}", hide(&checked.text()));
+    assert_eq!(checked.header("content-security-policy").map(str::to_string), Some(check_policy(&format!("https://book-0-zod.localhost:{port}"))));
+    let body = format!("pass={}&sealed=1", pass_in(&checked.text()));
+    let entered = http(port, Some(&format!("book-0-zod.localhost:{port}")), "POST", "/_ship/check/in/open", &FROM_CHECK, body.as_bytes());
     assert_eq!(entered.status, 200, "{}", hide(&entered.text()));
     let set = entered.header("set-cookie").unwrap();
     assert!(set.starts_with("__Host-ship_page="), "the cookie is __Host-ship_page behind TLS");
@@ -672,9 +750,13 @@ fn a_code_opens_one_agents_page_once() {
         assert!(answer.text().contains(&back), "{}", hide(&answer.text()));
         assert!(cookie_token(answer).is_none());
     };
+    let checked = |answer: &Answer| {
+        assert_eq!(answer.status, 200, "{}", hide(&answer.text()));
+        assert!(cookie_token(answer).is_none() && answer.text().contains("name=\"pass\""), "{}", hide(&answer.text()));
+    };
     // Used once, then not again.
     let code = site.code("book");
-    assert_eq!(site.enter("book", &code).status, 200);
+    checked(&site.enter("book", &code));
     refused(&site.enter("book", &code));
     // A code for one agent does not open another's, and is used up by trying.
     let code = site.code("book");
@@ -687,7 +769,7 @@ fn a_code_opens_one_agents_page_once() {
     assert_eq!(nec.status, 403);
     assert!(nec.text().contains(&format!("<a href=\"{}/\">Back to ~nec</a>", site.origin("nec"))), "{}", hide(&nec.text()));
     assert!(site.rt.page_sessions("~nec").unwrap().is_empty());
-    assert_eq!(site.enter("book", &code).status, 200);
+    checked(&site.enter("book", &code));
     refused(&site.enter("book", &code));
     // Out of time.
     let codes: Vec<String> = site.rt.page_codes_for("~zod", site.device, &["book".to_string()], Duration::from_millis(1)).unwrap().into_iter().flatten().collect();
@@ -706,8 +788,8 @@ fn a_code_opens_one_agents_page_once() {
     for wrong in ["", "zz", &"A".repeat(32), &"0".repeat(31), &"0".repeat(33), "0123456789abcdef0123456789abcde%"] {
         refused(&site.enter("book", wrong));
     }
-    // None of that opened a session: the two are the first code's and the one ~nec refused.
-    assert_eq!(site.rt.page_sessions("~zod").unwrap().len(), 2);
+    // None of that opened a session: a good code makes a pass, and only the pass opens the page.
+    assert!(site.rt.page_sessions("~zod").unwrap().is_empty());
 }
 
 #[test]
@@ -735,7 +817,8 @@ fn opening_a_page_takes_a_good_code_and_nothing_else() {
     for (case, headers) in worlds.iter().enumerate() {
         let answer = site.at("book-0-zod", "POST", "/_ship/enter", headers, format!("code={}", site.code("book")).as_bytes());
         assert_eq!(answer.status, 200, "world {case}");
-        assert!(cookie_token(&answer).is_some(), "world {case}: a session cookie");
+        assert!(cookie_token(&answer).is_none(), "world {case}: no cookie yet");
+        assert!(cookie_token(&site.send_open("book", &format!("pass={}&sealed=1", pass_in(&answer.text())))).is_some(), "world {case}: the pass opens it");
     }
     // The same headers with a code that is not good: refused, in every one.
     for (case, headers) in worlds.iter().enumerate() {
@@ -905,7 +988,7 @@ fn a_request_at_an_app_address_other_than_get_must_come_from_its_own_page() {
     let port = secure.addr().port();
     let codes = issued(&site.rt, "~zod", site.device, &["book"]);
     let at = |method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]| http(port, Some(&format!("book-0-zod.localhost:{port}")), method, path, headers, body);
-    let locked = cookie_token(&at("POST", "/_ship/enter", &FROM_SHIP, format!("code={}", codes[0]).as_bytes())).unwrap();
+    let locked = open_at(port, &format!("book-0-zod.localhost:{port}"), &pass_in(&at("POST", "/_ship/enter", &FROM_SHIP, format!("code={}", codes[0]).as_bytes()).text())).unwrap();
     let cookie = format!("__Host-ship_page={locked}");
     for (scheme, status) in [("http", 403), ("https", 200)] {
         let origin = format!("{scheme}://book-0-zod.localhost:{port}");
@@ -927,18 +1010,19 @@ fn a_request_at_an_app_address_other_than_get_must_come_from_its_own_page() {
 fn every_answer_at_an_app_address_keeps_the_page_to_itself() {
     let site = site("policy");
     let token = site.open("book");
-    let page_headers = |answer: &Answer, policy: &str, what: &str| {
+    let page_headers_with = |answer: &Answer, policy: &str, allowlist: &str, what: &str| {
         assert_eq!(answer.header("content-security-policy"), Some(policy), "{what}");
         assert_eq!(answer.header("cross-origin-opener-policy"), Some("same-origin"), "{what}");
         assert_eq!(answer.header("referrer-policy"), Some("no-referrer"), "{what}");
         assert_eq!(answer.header("x-content-type-options"), Some("nosniff"), "{what}");
         assert_eq!(answer.header("cache-control"), Some("no-store"), "{what}");
         assert_eq!(answer.headers.iter().filter(|(name, _)| name == "content-security-policy").count(), 1, "{what}");
-        // The allowlist with the page policy, exactly once; with any other policy, none.
+        // Exactly one allowlist on every answer there, whatever its policy: the answer's own, for
+        // the check page and the refused page, and the page's on every other.
         let allowlists: Vec<&str> = answer.headers.iter().filter(|(name, _)| name == "connection-allowlist").map(|(_, value)| value.as_str()).collect();
-        let expected: &[&str] = if policy == PAGE_POLICY { &[PAGE_ALLOWLIST] } else { &[] };
-        assert_eq!(allowlists, expected, "{what}");
+        assert_eq!(allowlists, [allowlist], "{what}");
     };
+    let page_headers = |answer: &Answer, policy: &str, what: &str| page_headers_with(answer, policy, PAGE_ALLOWLIST, what);
     let types: HashMap<&str, &str> = [("app.js", "text/javascript; charset=utf-8"), ("index.html", "text/html; charset=utf-8"), ("lib/guestbook.js", "text/javascript; charset=utf-8"), ("lib/ship.js", "text/javascript; charset=utf-8"), ("style.css", "text/css; charset=utf-8")].into();
     for (path, body) in page_files() {
         let answer = site.page("book", &token, "GET", &format!("/{path}"), &[], b"");
@@ -978,9 +1062,29 @@ fn every_answer_at_an_app_address_keeps_the_page_to_itself() {
         page_headers(&answer, PAGE_POLICY, "a service worker's script");
     }
     assert_eq!(site.page("book", &token, "GET", "/sw.js", &[("Service-Worker", "script"), ("Authorization", "Bearer x")], b"").status, 401);
-    page_headers(&site.enter("book", &site.code("book")), PAGE_POLICY, "the page a good code arrives at");
-    let refused = site.enter("book", "0123");
-    page_headers(&refused, "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'", "a refused code");
+    let (app, ship) = (site.origin("book-0-zod"), site.origin("zod"));
+    let checked = site.enter("book", &site.code("book"));
+    page_headers_with(&checked, &check_policy(&app), &check_allowlist(&app, &ship), "the check page a good code arrives at");
+    page_headers(&site.send_open("book", &format!("pass={}&sealed=1", pass_in(&checked.text()))), PAGE_POLICY, "the page a good pass arrives at");
+    page_headers_with(&site.enter("book", "0123"), APP_WORDS_POLICY, &refused_allowlist(&ship), "a refused code");
+    page_headers_with(&site.send_open("book", &format!("pass={}&sealed=1", "0".repeat(32))), APP_WORDS_POLICY, &refused_allowlist(&ship), "a refused pass");
+    page_headers(&site.at("book-0-zod", "POST", "/_ship/check/in/open", &FROM_SHIP, b""), PAGE_POLICY, "a pass sent from elsewhere");
+    // The check page's five fixed answers.
+    for (path, policy) in [("/_ship/check/in/check.js", APP_API_POLICY), ("/_ship/check/in/fetch", APP_API_POLICY), ("/_ship/check/out/fetch", APP_API_POLICY), ("/_ship/check/in/frame", CHECK_FRAME_POLICY), ("/_ship/check/out/frame", CHECK_FRAME_POLICY)] {
+        let answer = site.at("book-0-zod", "GET", path, &[], b"");
+        assert_eq!(answer.status, 200, "{path}");
+        page_headers(&answer, policy, path);
+        assert_eq!(page_headers_count(&answer), 1, "{path}");
+    }
+    // A refusal before routing, at the check page's address, with the page's list.
+    let early = site.at("book-0-zod", "POST", "/_ship/check/in/open", &[("Transfer-Encoding", "chunked")], b"");
+    assert_eq!(early.status, 501);
+    page_headers(&early, PAGE_POLICY, "a refusal before routing at the check page's address");
+}
+
+/// How many `Connection-Allowlist` fields an answer carries.
+fn page_headers_count(answer: &Answer) -> usize {
+    answer.headers.iter().filter(|(name, _)| name == "connection-allowlist").count()
 }
 
 #[test]
@@ -1018,15 +1122,23 @@ fn where_a_request_is_sent_is_built_from_checked_names() {
     assert!(!refused.text().to_lowercase().contains("book-0-zod.localhost:000"), "{}", hide(&refused.text()));
     let home = http(port, Some(&format!("ZOD.LocalHost:{port}")), "GET", "/", &[("Cookie", &site.ship_cookie())], b"");
     assert!(home.text().contains(&format!("action=\"http://book-0-zod.localhost:{port}/_ship/enter\"")), "{}", hide(&home.text()));
-    // No answer carries anything of the request's host as it was written.
+    // No answer carries anything of the request's host as it was written: the check page's policy
+    // and allowlist, and the refused page's allowlist, are built from the checked names too.
     let code = site.code("book");
-    let entered = http(port, Some(odd), "POST", "/_ship/enter", &FROM_SHIP, format!("code={code}").as_bytes());
+    let checked = http(port, Some(odd), "POST", "/_ship/enter", &FROM_SHIP, format!("code={code}").as_bytes());
+    assert_eq!(checked.status, 200);
+    assert_eq!(checked.header("content-security-policy").map(str::to_string), Some(check_policy("http://book-0-zod.localhost:80")));
+    assert_eq!(checked.header("connection-allowlist").map(str::to_string), Some(check_allowlist("http://book-0-zod.localhost:80", "http://zod.localhost:80")));
+    assert_eq!(refused.header("connection-allowlist").map(str::to_string), Some(refused_allowlist("http://zod.localhost:80")));
+    let body = format!("pass={}&sealed=1", pass_in(&checked.text()));
+    let entered = http(port, Some(odd), "POST", "/_ship/check/in/open", &FROM_CHECK, body.as_bytes());
     assert_eq!(entered.status, 200);
-    // Only what carries an address is looked at: the redirect, the policy, and the cookie's
-    // attributes (never its value, a random token that could hold those digits by chance).
+    // Only what carries an address is looked at: the redirect, the policy, the allowlist, and the
+    // cookie's attributes (never its value, a random token that could hold those digits by chance;
+    // nor the check page's body, which holds a random pass).
     let written = "00080";
-    for answer in [&answer, &refused, &home, &entered] {
-        let mut addressed: Vec<(&str, &str)> = ["location", "content-security-policy"].iter().filter_map(|name| answer.header(name).map(|value| (*name, value))).collect();
+    for answer in [&answer, &refused, &home, &checked, &entered] {
+        let mut addressed: Vec<(&str, &str)> = ["location", "content-security-policy", "connection-allowlist"].iter().filter_map(|name| answer.header(name).map(|value| (*name, value))).collect();
         addressed.extend(set_cookies(answer).into_iter().map(|set| ("set-cookie attributes", set.split_once(';').map_or("", |(_, attributes)| attributes))));
         for (name, value) in addressed {
             assert!(!value.contains("BOOK") && !value.contains("Zod") && !value.contains(written), "{name}");
@@ -1122,7 +1234,7 @@ fn sessions_end_with_their_device_on_leaving_and_with_their_page() {
     let signin = site.rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
     let (_, device) = site.rt.sign_in_once("~zod", &signin, "again").unwrap();
     let codes = issued(&site.rt, "~zod", device.id, &["book"]);
-    let book = site.rt.page_enter("~zod", "book", &codes[0]).unwrap().unwrap();
+    let book = session_of(&site.rt, "~zod", "book", &codes[0]);
     let new = site.rt.add_module(&with_section(&wasm("counter"), "ship.page.v1", &small_page("<p>a new page</p>"))).unwrap();
     site.rt.install("~zod", "book", &new, &counter_manifest()).unwrap();
     let answer = site.page("book", &book, "GET", "/", &[], b"");
@@ -1144,7 +1256,7 @@ fn sessions_end_with_their_device_on_leaving_and_with_their_page() {
 fn codes_waiting_and_sessions_held_are_bounded() {
     // The bounds as the plan states them, written out here so that a change to any shows.
     assert_eq!((runtime::page::MOST_CODES, runtime::page::MOST_SESSIONS, runtime::page::MOST_LISTED), (512, 1024, 64));
-    assert_eq!((runtime::page::CACHE_ENTRIES, runtime::page::CACHE_BYTES, runtime::page::CODE_MILLIS), (8, 32 << 20, 120_000));
+    assert_eq!((runtime::page::CACHE_ENTRIES, runtime::page::CACHE_BYTES, runtime::page::CODE_MILLIS, runtime::page::PASS_MILLIS), (8, 32 << 20, 120_000, 600_000));
     let site = site("bounds");
     // 600 codes made: the newest 512 are kept, the oldest dropped.
     let agents = vec!["book".to_string(); 600];
@@ -1152,12 +1264,15 @@ fn codes_waiting_and_sessions_held_are_bounded() {
     assert_eq!(codes.len(), 600);
     assert_eq!(site.rt.page_codes_waiting("~zod").unwrap(), 512);
     assert!(site.rt.page_enter("~zod", "book", &codes[87]).unwrap().is_none());
-    assert!(site.rt.page_enter("~zod", "book", &codes[88]).unwrap().is_some());
+    let pass = site.rt.page_enter("~zod", "book", &codes[88]).unwrap().expect("a pass");
+    // A pass waits among the codes, under the same bound.
+    assert_eq!(site.rt.page_codes_waiting("~zod").unwrap(), 512);
+    assert!(site.rt.page_open("~zod", "book", &pass).unwrap().is_some());
     // 1030 sessions opened (and the one just above): the newest 1024 are kept.
     let mut tokens = Vec::new();
     for _ in 0..1030 {
         let code = issued(&site.rt, "~zod", site.device, &["book"]).remove(0);
-        tokens.push(site.rt.page_enter("~zod", "book", &code).unwrap().unwrap());
+        tokens.push(session_of(&site.rt, "~zod", "book", &code));
     }
     assert_eq!(site.rt.page_sessions("~zod").unwrap().len(), 1024);
     assert_eq!(site.rt.page_session("~zod", "book", &tokens[5]).unwrap(), None);
@@ -1234,7 +1349,7 @@ fn a_session_is_good_only_while_its_agent_has_a_page() {
         let code = rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
         let (_, device) = rt.sign_in_once("~zod", &code, "a browser").unwrap();
         let codes = issued(&rt, "~zod", device.id, &["book"]);
-        (rt.page_enter("~zod", "book", &codes[0]).unwrap().unwrap(), device.id)
+        (session_of(&rt, "~zod", "book", &codes[0]), device.id)
     };
     // Opened again under a limit the page is over: the agent has no page now, so it is not
     // listed, and its session, still held, opens nothing.
@@ -1387,14 +1502,14 @@ fn behind_tls_cookies_are_host_locked_so_no_page_beside_the_ship_can_plant_one()
     let _ = before;
     // A page's session: host-locked, read under that name alone, with planted ones ahead of it.
     let codes = issued(&site.rt, "~zod", site.device, &["book", "other"]);
-    let book = cookie_token(&at("book-0-zod", "POST", "/_ship/enter", &FROM_SHIP, format!("code={}", codes[0]).as_bytes())).unwrap();
-    let other = cookie_token(&at("other-0-zod", "POST", "/_ship/enter", &FROM_SHIP, format!("code={}", codes[1]).as_bytes())).unwrap();
+    let book = open_at(port, &format!("book-0-zod.localhost:{port}"), &pass_in(&at("book-0-zod", "POST", "/_ship/enter", &FROM_SHIP, format!("code={}", codes[0]).as_bytes()).text())).unwrap();
+    let other = open_at(port, &format!("other-0-zod.localhost:{port}"), &pass_in(&at("other-0-zod", "POST", "/_ship/enter", &FROM_SHIP, format!("code={}", codes[1]).as_bytes()).text())).unwrap();
     // Behind TLS a page's cookie is found in any `Cookie` field; without TLS in the first alone.
     let fields = [("Cookie", "theme=dark".to_string()), ("Cookie", format!("__Host-ship_page={book}"))];
     let fields: Vec<(&str, &str)> = fields.iter().map(|(name, value)| (*name, value.as_str())).collect();
     assert_eq!(at("book-0-zod", "GET", "/", &fields, b"").status, 200);
     let plain_codes = issued(&site.rt, "~zod", site.device, &["book"]);
-    let plain_book = cookie_token(&site.enter("book", &plain_codes[0])).unwrap();
+    let plain_book = cookie_token(&site.send_open("book", &format!("pass={}&sealed=1", pass_in(&site.enter("book", &plain_codes[0]).text())))).unwrap();
     let second = format!("ship_page={plain_book}");
     assert_eq!(site.at("book-0-zod", "GET", "/", &[("Cookie", "theme=dark"), ("Cookie", &second)], b"").status, 303);
     assert_eq!(site.at("book-0-zod", "GET", "/", &[("Cookie", &second), ("Cookie", "theme=dark")], b"").status, 200);
@@ -1473,4 +1588,301 @@ fn the_probe_keeps_its_notes_in_bounds_and_its_page_is_served_whole() {
     // Another app's session is nothing at the probe's address.
     let book = site.open("book");
     assert_eq!(site.call("probe", &book, "/_ship/api/probe/State", "{}").status, 401);
+}
+
+// The browser check (step S2): a good code gives the ship's check page, which holds a pass, and the
+// pass sent on from it opens the page.
+
+/// The check page's words, written out here apart from the server's.
+const COULD_NOT: &str = "Your ship could not check whether this browser stops this page from sending what you see here to other places.";
+const DOES_NOT: &str = "This browser does not stop this page from sending what you see here to other places.";
+const UNDER_EITHER: &str = "Your ship asks every browser to do that, and recent versions of Chrome do. If you open the page here it can still use only this one app on your ship, but it could pass on what it learns.";
+const REFUSES: &str = "This ship opens a page only in a browser that passes this check.";
+
+/// A site whose server refuses to open a page where the check was not passed.
+fn refusing_site(label: &str) -> Site {
+    site_with(label, fast(), ServerConfig { ship_host_suffix: Some(".localhost".into()), unsealed_pages: runtime::server::Unsealed::Refuse, ..ServerConfig::default() })
+}
+
+#[test]
+fn a_good_code_gives_the_check_page_and_no_cookie_and_the_pass_in_it_opens() {
+    let site = site("check-page");
+    let (app, ship) = (site.origin("book-0-zod"), site.origin("zod"));
+    let checked = site.enter("book", &site.code("book"));
+    let html = checked.text();
+    assert_eq!((checked.status, checked.header("content-type")), (200, Some("text/html; charset=utf-8")), "{}", hide(&html));
+    assert!(set_cookies(&checked).is_empty(), "the check page set a cookie");
+    assert_eq!(checked.header("content-security-policy").map(str::to_string), Some(check_policy(&app)));
+    let allowlists: Vec<&str> = checked.headers.iter().filter(|(name, _)| name == "connection-allowlist").map(|(_, value)| value.as_str()).collect();
+    assert_eq!(allowlists, [check_allowlist(&app, &ship).as_str()]);
+    // The policy lets fetches and frames reach every address of the app's own origin, the `out`
+    // ones included: only the allowlist tells `in` from `out`.
+    assert!(check_policy(&app).contains("connect-src 'self';") && check_policy(&app).contains("frame-src 'self';"));
+    for (name, value) in [("cross-origin-opener-policy", "same-origin"), ("referrer-policy", "no-referrer"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
+        assert_eq!(checked.header(name), Some(value), "{name}");
+    }
+    // Its words, word for word, in a block a style rule shows after a second with no script; the
+    // "does not" form hidden for the script to show; the form with the pass and `sealed=0`, and its
+    // button; a link back to the ship; and one script, the ship's own, at its fixed address.
+    let pass = pass_in(&html);
+    assert!(pass.len() == 32 && pass.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "a pass is 32 small hexadecimal digits");
+    for part in [
+        "<title>Opening book</title>".to_string(),
+        "<h1>Opening book</h1><div class=\"check\"><p id=\"checking\">Checking this browser.</p><div id=\"words\">".to_string(),
+        "#words{animation:ship-check-hiding 1s step-end}".to_string(),
+        "@keyframes ship-check-hiding{from,to{visibility:hidden}}".to_string(),
+        format!("<p id=\"unknown\">{COULD_NOT}</p>"),
+        format!("<p id=\"unsealed\" hidden>{DOES_NOT}</p>"),
+        format!("<p>{UNDER_EITHER}</p>"),
+        format!("<form id=\"open\" method=\"post\" action=\"/_ship/check/in/open\"><input type=\"hidden\" name=\"pass\" value=\"{pass}\"><input type=\"hidden\" name=\"sealed\" value=\"0\"><button type=\"submit\">Open anyway</button></form>"),
+        format!("<p><a href=\"{ship}/\">Back to ~zod</a></p></div></div>"),
+        "<script type=\"module\" src=\"/_ship/check/in/check.js\"></script>".to_string(),
+    ] {
+        assert!(html.contains(&part), "{} not in {}", hide(&part), hide(&html));
+    }
+    assert_eq!(html.matches("<script").count(), 1, "{}", hide(&html));
+    assert!(!html.contains(REFUSES) && !html.contains('\u{2014}'));
+    // The pass is in the body once, in its field, and in no header.
+    assert_eq!(html.matches(pass.as_str()).count(), 1, "the pass is in the body more than once");
+    assert!(checked.headers.iter().all(|(_, value)| !value.contains(pass.as_str())), "the pass is in a header");
+    assert!(site.rt.page_sessions("~zod").unwrap().is_empty());
+    // The pass sent on, with `sealed=0` (what "Open anyway" sends) as with `sealed=1`: the arrival
+    // page, and a session for that agent and device.
+    let opened = site.send_open("book", &format!("pass={pass}&sealed=0"));
+    assert_eq!(opened.status, 200, "{}", hide(&opened.text()));
+    let token = cookie_token(&opened).expect("a session cookie");
+    assert!(opened.text().contains("<meta http-equiv=\"refresh\" content=\"0; url=/\">"), "{}", hide(&opened.text()));
+    assert_eq!(site.rt.page_sessions("~zod").unwrap().iter().map(|(agent, device, _)| (agent.as_str(), *device)).collect::<Vec<_>>(), [("book", site.device)]);
+    assert_eq!(site.page("book", &token, "GET", "/", &[], b"").body, index_html());
+    let token = cookie_token(&site.send_open("book", &format!("pass={}&sealed=1", site.pass("book")))).expect("a session cookie");
+    assert_eq!(site.page("book", &token, "GET", "/", &[], b"").status, 200);
+}
+
+#[test]
+fn under_refuse_a_page_opens_only_where_the_check_was_passed() {
+    let site = refusing_site("check-refuse");
+    let ship = site.origin("zod");
+    let checked = site.enter("book", &site.code("book"));
+    let html = checked.text();
+    let pass = pass_in(&html);
+    // No button: a sentence in its place, and the form kept for the script to send.
+    assert!(html.contains(&format!("<form id=\"open\" method=\"post\" action=\"/_ship/check/in/open\"><input type=\"hidden\" name=\"pass\" value=\"{pass}\"><input type=\"hidden\" name=\"sealed\" value=\"0\"></form><p>{REFUSES}</p>")), "{}", hide(&html));
+    assert!(!html.contains("Open anyway") && !html.contains("<button"), "{}", hide(&html));
+    assert!(html.contains(COULD_NOT) && html.contains(DOES_NOT) && html.contains(UNDER_EITHER));
+    // `sealed=0`: the refused page, with its words, its list, and no session.
+    let refused = site.send_open("book", &format!("pass={pass}&sealed=0"));
+    assert_eq!(refused.status, 403);
+    assert!(refused.text().contains("<p>This ship opens a page only in a browser that passes its check.</p>"), "{}", hide(&refused.text()));
+    assert!(refused.text().contains(&format!("<a href=\"{ship}/\">Back to ~zod</a>")));
+    assert_eq!(refused.header("connection-allowlist").map(str::to_string), Some(refused_allowlist(&ship)));
+    assert!(cookie_token(&refused).is_none());
+    assert!(site.rt.page_sessions("~zod").unwrap().is_empty());
+    // `sealed=1`: opens, with a fresh pass and with the same one (refused before it was looked at).
+    assert!(cookie_token(&site.send_open("book", &format!("pass={pass}&sealed=1"))).is_some(), "the same pass, sealed=1");
+    assert!(cookie_token(&site.send_open("book", &format!("pass={}&sealed=1", site.pass("book")))).is_some(), "a fresh pass, sealed=1");
+    assert_eq!(site.rt.page_sessions("~zod").unwrap().len(), 2);
+}
+
+#[test]
+fn a_pass_opens_once_for_its_agent_while_its_device_is_signed_in_and_its_agent_listed() {
+    let site = site("passes");
+    let ship = site.origin("zod");
+    let refused = |answer: &Answer| {
+        assert_eq!((answer.status, answer.header("content-type")), (403, Some("text/html; charset=utf-8")), "{}", hide(&answer.text()));
+        assert!(answer.text().contains(&format!("<a href=\"{ship}/\">Back to ~zod</a>")), "{}", hide(&answer.text()));
+        assert_eq!(answer.header("connection-allowlist").map(str::to_string), Some(refused_allowlist(&ship)));
+        assert!(cookie_token(answer).is_none());
+    };
+    let open = |agent: &str, pass: &str| site.send_open(agent, &format!("pass={pass}&sealed=1"));
+    // Once.
+    let pass = site.pass("book");
+    assert_eq!(open("book", &pass).status, 200);
+    refused(&open("book", &pass));
+    // For its own agent, and used up by trying another's.
+    let pass = site.pass("book");
+    refused(&open("other", &pass));
+    refused(&open("book", &pass));
+    // Not another ship's: presented there it is refused, and stays good where it was made.
+    let pass = site.pass("book");
+    let nec = http(site.port, Some(&site.host("book-0-nec")), "POST", "/_ship/check/in/open", &FROM_CHECK, format!("pass={pass}&sealed=1").as_bytes());
+    assert_eq!(nec.status, 403);
+    assert!(nec.text().contains(&format!("<a href=\"{}/\">Back to ~nec</a>", site.origin("nec"))), "{}", hide(&nec.text()));
+    assert!(site.rt.page_sessions("~nec").unwrap().is_empty());
+    assert_eq!(open("book", &pass).status, 200);
+    // Its device signed out between the pass's making and its use.
+    let signin = site.rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
+    let (_, second) = site.rt.sign_in_once("~zod", &signin, "second").unwrap();
+    let pass = site.rt.page_enter("~zod", "book", &issued(&site.rt, "~zod", second.id, &["book"])[0]).unwrap().unwrap();
+    assert!(site.rt.revoke_device("~zod", second.id).unwrap());
+    refused(&open("book", &pass));
+    // Its agent no longer listed (given a module without a page): refused.
+    let pass = site.pass("other");
+    let counter = site.rt.add_module(&wasm("counter")).unwrap();
+    site.rt.install("~zod", "other", &counter, &counter_manifest()).unwrap();
+    refused(&open("other", &pass));
+    // Ending the app's sessions from the ship's page drops its waiting passes.
+    let pass = site.pass("book");
+    assert_eq!(site.at("zod", "POST", "/pages/book/end", &[("Authorization", &format!("Bearer {}", site.token))], b"").status, 204);
+    refused(&open("book", &pass));
+    // A code offered as a pass opens nothing, nor a pass offered as a code; each stays good for
+    // what it is.
+    let code = site.code("book");
+    refused(&open("book", &code));
+    let pass = pass_in(&site.enter("book", &code).text());
+    refused(&site.enter("book", &pass));
+    assert_eq!(open("book", &pass).status, 200);
+    // Good for ten minutes (the expiry itself is held inside the crate, `page_tests.rs`).
+    assert_eq!(runtime::page::PASS_MILLIS, 600_000);
+    // Not a pass at all.
+    for wrong in ["", "zz", &"A".repeat(32), &"0".repeat(31), &"0".repeat(33), &"0".repeat(32)] {
+        refused(&open("book", wrong));
+    }
+}
+
+#[test]
+fn opening_takes_a_pass_in_the_check_pages_own_spelling_and_nothing_else() {
+    let site = site("open-shape");
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    let own = ("Sec-Fetch-Site", "same-origin");
+    let pass = site.pass("book");
+    // Upper-case digits with a letter among them for certain, so never the pass itself.
+    let upper = format!("A{}", pass[1..].to_ascii_uppercase());
+    let encoded = format!("%{:02x}{}", pass.as_bytes()[0], &pass[1..]);
+    for (case, headers, body) in [
+        ("not a form", vec![own], format!("pass={pass}&sealed=1")),
+        ("plain text", vec![own, ("Content-Type", "text/plain")], format!("pass={pass}&sealed=1")),
+        ("JSON", vec![own, ("Content-Type", "application/json")], format!("{{\"pass\": \"{pass}\", \"sealed\": 1}}")),
+        ("the other order", vec![own, form], format!("sealed=1&pass={pass}")),
+        ("no sealed", vec![own, form], format!("pass={pass}")),
+        ("sealed of 2", vec![own, form], format!("pass={pass}&sealed=2")),
+        ("sealed empty", vec![own, form], format!("pass={pass}&sealed=")),
+        ("a field after", vec![own, form], format!("pass={pass}&sealed=1&x=1")),
+        ("a field before", vec![own, form], format!("x=1&pass={pass}&sealed=1")),
+        ("a capital", vec![own, form], format!("Pass={pass}&sealed=1")),
+        ("capital digits", vec![own, form], format!("pass={upper}&sealed=1")),
+        ("an encoded digit", vec![own, form], format!("pass={encoded}&sealed=1")),
+        ("an encoded name", vec![own, form], format!("%70ass={pass}&sealed=1")),
+        ("a space", vec![own, form], format!("pass={pass}&sealed=1 ")),
+    ] {
+        let answer = site.at("book-0-zod", "POST", "/_ship/check/in/open", &headers, body.as_bytes());
+        assert_eq!(answer.status, 403, "{case}");
+        assert!(answer.text().contains("It was not opened with the form on the ship&#39;s check page."), "{case}: {}", hide(&answer.text()));
+    }
+    // None of those was looked at as a pass, so it still opens the page, in its own spelling.
+    assert!(cookie_token(&site.send_open("book", &format!("pass={pass}&sealed=1"))).is_some());
+    let answer = site.at("book-0-zod", "GET", "/_ship/check/in/open", &[], b"");
+    assert_eq!((answer.status, answer.header("allow")), (405, Some("POST")));
+}
+
+#[test]
+fn opening_holds_a_browser_that_says_where_it_came_from_to_the_apps_own_page() {
+    let site = site("open-own-page");
+    let (app, other) = (site.origin("book-0-zod"), site.origin("other-0-zod"));
+    let form = ("Content-Type", "application/x-www-form-urlencoded");
+    // A browser that says where the request came from must say the app's own page: anything else
+    // is 403, and the pass is not looked at.
+    let pass = site.pass("book");
+    let body = format!("pass={pass}&sealed=1");
+    for site_said in ["cross-site", "same-site", "none", "Same-Site"] {
+        for origin in [None, Some(app.as_str()), Some("null")] {
+            let mut headers = vec![form, ("Sec-Fetch-Site", site_said)];
+            headers.extend(origin.map(|origin| ("Origin", origin)));
+            let answer = site.at("book-0-zod", "POST", "/_ship/check/in/open", &headers, body.as_bytes());
+            assert_eq!((answer.status, answer.text().as_str()), (403, "this request did not come from the app's own page"), "{headers:?}");
+            assert!(cookie_token(&answer).is_none());
+        }
+    }
+    // Every `Sec-Fetch-Site` field is looked at: `same-origin` beside `cross-site`, in either order,
+    // is 403, and the pass is not looked at.
+    for fields in [[("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")], [("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Site", "same-origin")]] {
+        let mut headers = vec![form];
+        headers.extend(fields);
+        let answer = site.at("book-0-zod", "POST", "/_ship/check/in/open", &headers, body.as_bytes());
+        assert_eq!((answer.status, answer.text().as_str()), (403, "this request did not come from the app's own page"), "{headers:?}");
+        assert!(cookie_token(&answer).is_none());
+    }
+    // Two fields that both say `same-origin`, in different case, open (a fresh pass).
+    let both = format!("pass={}&sealed=1", site.pass("book"));
+    let opened = site.at("book-0-zod", "POST", "/_ship/check/in/open", &[form, ("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "SAME-ORIGIN")], both.as_bytes());
+    assert!(cookie_token(&opened).is_some(), "two same-origin fields: {}", hide(&opened.text()));
+    // The first pass is still good: `same-origin` in one field opens, in any case.
+    let opened = site.at("book-0-zod", "POST", "/_ship/check/in/open", &[form, ("Sec-Fetch-Site", "Same-Origin")], body.as_bytes());
+    assert!(cookie_token(&opened).is_some(), "{}", hide(&opened.text()));
+    // A browser that says nothing of where it came from is not shut out: there the pass is the
+    // proof, and `Origin`, `Referer` and cookies are not looked at (a fresh pass each time).
+    let page_cookie = format!("ship_page={}", site.open("other"));
+    let ship_cookie = site.ship_cookie();
+    for headers in [
+        vec![form, ("Origin", "null")],
+        vec![form, ("Origin", app.as_str())],
+        vec![form, ("Origin", other.as_str())],
+        vec![form, ("Origin", "http://elsewhere.example"), ("Referer", "http://elsewhere.example/")],
+        vec![form],
+        vec![form, ("Cookie", page_cookie.as_str())],
+        vec![form, ("Cookie", ship_cookie.as_str())],
+    ] {
+        let body = format!("pass={}&sealed=1", site.pass("book"));
+        let answer = site.at("book-0-zod", "POST", "/_ship/check/in/open", &headers, body.as_bytes());
+        assert_eq!(answer.status, 200, "{headers:?}: {}", hide(&answer.text()));
+        assert!(cookie_token(&answer).is_some(), "{headers:?}: a session cookie");
+    }
+    // And there, no pass, or one that is not good, opens nothing.
+    let sessions = site.rt.page_sessions("~zod").unwrap().len();
+    for body in ["", "sealed=1", &format!("pass={}&sealed=1", "0".repeat(32))] {
+        assert_eq!(site.at("book-0-zod", "POST", "/_ship/check/in/open", &[form], body.as_bytes()).status, 403, "{body:?}");
+    }
+    assert_eq!(site.rt.page_sessions("~zod").unwrap().len(), sessions);
+}
+
+#[test]
+fn the_check_pages_five_fixed_answers_are_the_same_for_everyone() {
+    let site = site("check-fixed");
+    let token = site.open("book");
+    let script = fs::read(workspace().join("runtime/src/page_check.js")).unwrap();
+    let frame = |word: &str| format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{word}</title></head><body></body></html>").into_bytes();
+    let fixed: [(&str, &str, Vec<u8>, &str); 5] = [
+        ("/_ship/check/in/check.js", "text/javascript; charset=utf-8", script, APP_API_POLICY),
+        ("/_ship/check/in/fetch", "text/plain; charset=utf-8", b"in".to_vec(), APP_API_POLICY),
+        ("/_ship/check/out/fetch", "text/plain; charset=utf-8", b"out".to_vec(), APP_API_POLICY),
+        ("/_ship/check/in/frame", "text/html; charset=utf-8", frame("in"), CHECK_FRAME_POLICY),
+        ("/_ship/check/out/frame", "text/html; charset=utf-8", frame("out"), CHECK_FRAME_POLICY),
+    ];
+    let cookie = format!("ship_page={token}");
+    for (path, kind, body, policy) in &fixed {
+        // With this app's session, with none, at an app with no page, at an agent not installed, and
+        // at another ship's app; and with a query, which is not looked at.
+        let answers = [
+            site.at("book-0-zod", "GET", path, &[("Cookie", &cookie)], b""),
+            site.at("book-0-zod", "GET", path, &[], b""),
+            site.at("book-0-zod", "GET", &format!("{path}?v=unsealed"), &[], b""),
+            site.at("counter-0-zod", "GET", path, &[], b""),
+            site.at("nothing-0-zod", "GET", path, &[("Cookie", &cookie)], b""),
+            http(site.port, Some(&site.host("book-0-nec")), "GET", path, &[], b""),
+        ];
+        for answer in &answers {
+            assert_eq!((answer.status, answer.header("content-type"), &answer.body), (200, Some(*kind), body), "{path}");
+            assert_eq!(answer.header("content-security-policy"), Some(*policy), "{path}");
+            assert_eq!(answer.header("connection-allowlist"), Some(PAGE_ALLOWLIST), "{path}");
+            assert_eq!(page_headers_count(answer), 1, "{path}");
+            assert!(set_cookies(answer).is_empty(), "{path}");
+        }
+        for method in ["POST", "HEAD", "PUT"] {
+            let answer = site.at("book-0-zod", method, path, &[("Sec-Fetch-Site", "same-origin")], b"");
+            assert_eq!((answer.status, answer.header("allow")), (405, Some("GET")), "{method} {path}");
+        }
+        // Not at the ship's own address.
+        assert_eq!(site.at("zod", "GET", path, &[("Cookie", &site.ship_cookie())], b"").status, 404, "{path}");
+    }
+    // They leave the ship as it was: asked for with every ship asleep, they wake none.
+    site.rt.sleep_idle(Duration::ZERO);
+    assert_eq!(site.rt.awake(), 0);
+    for (path, ..) in &fixed {
+        assert_eq!(site.at("book-0-zod", "GET", path, &[("Cookie", &cookie)], b"").status, 200, "{path}");
+        assert_eq!(site.at("nothing-0-zod", "GET", path, &[], b"").status, 200, "{path}");
+    }
+    assert_eq!(site.rt.awake(), 0, "a fixed answer woke a ship");
+    // Nothing else is there under /_ship/check/.
+    for path in ["/_ship/check", "/_ship/check/in", "/_ship/check/out/check.js", "/_ship/check/out/open", "/_ship/check/in/other", "/_ship/check/in/fetch/x"] {
+        assert_eq!(site.at("book-0-zod", "GET", path, &[], b"").status, 404, "{path}");
+    }
 }

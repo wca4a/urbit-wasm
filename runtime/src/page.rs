@@ -34,6 +34,11 @@ pub const CACHE_BYTES: usize = 32 << 20;
 /// How long a code the ship's own page makes is good for.
 pub const CODE_MILLIS: u64 = 120_000;
 
+/// How long a pass is good for: the one-time secret a good code is traded for, which the ship's
+/// check page holds while the browser is checked, and which then opens the page. Ten minutes, since
+/// the owner may be reading the check page's warning before pressing "Open anyway".
+pub const PASS_MILLIS: u64 = 600_000;
+
 /// The most page codes a ship keeps waiting. Making one more drops the oldest first, so the
 /// ship's own page always opens.
 pub const MOST_CODES: usize = 512;
@@ -125,9 +130,12 @@ pub enum Listed {
     NoAddress,
 }
 
-/// Labels for the two kinds of secret a page uses, apart from each other and from a device's
-/// token and a sign-in code, so that none can be offered as another.
+/// Labels for the three kinds of secret a page uses, apart from each other and from a device's
+/// token and a sign-in code, so that none can be offered as another. A pass is kept as a code is,
+/// in `page_codes`, under its own label: a code offered as a pass, or a pass as a code, is not
+/// found.
 const CODE_DOMAIN: &[u8] = b"ship.v1.page-code\n";
+const PASS_DOMAIN: &[u8] = b"ship.v1.page-pass\n";
 const SESSION_DOMAIN: &[u8] = b"ship.v1.page-session\n";
 
 /// A page's files, as they passed the checks: by path, each with its media type (where it is in
@@ -408,22 +416,55 @@ impl Runtime {
         })
     }
 
-    /// Trade a code for a session of `agent`'s page: a fresh token, returned this once (the ship
-    /// keeps only its hash), or `None` when the code is not one this ship made for this agent,
-    /// in time, for a device still signed in, while the ship lists the agent as having a page. The
-    /// code is used up whatever comes of it, and its use and the session's making are one
-    /// transaction. A code of another ship is not found here, and stays good where it was made.
+    /// Trade a code for a pass to `agent`'s page: a fresh pass (128 random bits, 32 hexadecimal
+    /// digits), returned this once (the ship keeps only its hash, in `page_codes`, under its own
+    /// label), good for `PASS_MILLIS`, for the same agent and device; or `None` when the code is not
+    /// one this ship made for this agent, in time, for a device still signed in, while the ship
+    /// lists the agent as having a page. Its use and the pass's making are one transaction: when it
+    /// commits on the ship that made the code, the code is used up, whether a pass was made or not
+    /// (at another app's address of that ship too); if it fails, the code is as it was, and the
+    /// failure of the ship's storage is an error. A code of another ship is not found here, and
+    /// stays good where it was made. No session is made here: that is `page_open`, with the pass.
     pub fn page_enter(&self, ship: &str, agent: &str, code: &str) -> Result<Option<String>, Error> {
         check_agent_name(agent)?;
         if !code_shape(code) {
             return Ok(None);
         }
-        let token = hex(&random_bytes::<32>()?);
-        let (code_hash, token_hash) = (secret_hash(CODE_DOMAIN, code), secret_hash(SESSION_DOMAIN, &token));
+        let pass = hex(&random_bytes::<16>()?);
+        let (code_hash, pass_hash) = (secret_hash(CODE_DOMAIN, code), secret_hash(PASS_DOMAIN, &pass));
         let made = self.inner.with_ship(ship, |ship| {
             ship.transact(|conn| {
                 let now = store::now_ms();
                 match store::page_code_take(conn, &code_hash, now)? {
+                    Some((for_agent, device)) if for_agent == agent && store::page_listed(conn, agent)? => {
+                        store::page_code_add(conn, &pass_hash, agent, device, now, now.saturating_add(PASS_MILLIS), MOST_CODES)?;
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            })
+        })?;
+        Ok(made.then_some(pass))
+    }
+
+    /// Trade a pass from `page_enter` for a session of `agent`'s page: a fresh token, returned
+    /// this once (the ship keeps only its hash), or `None` when the pass is not one this ship made
+    /// for this agent, in time, for a device still signed in, while the ship lists the agent as
+    /// having a page. Its use and the session's making are one transaction: when it commits, the
+    /// pass is used up, whether a session was made or not (for another agent's pass too); if it
+    /// fails, the pass is as it was. A pass of another ship is not found here, and stays good where
+    /// it was made; a code offered as a pass is not found either.
+    pub fn page_open(&self, ship: &str, agent: &str, pass: &str) -> Result<Option<String>, Error> {
+        check_agent_name(agent)?;
+        if !code_shape(pass) {
+            return Ok(None);
+        }
+        let token = hex(&random_bytes::<32>()?);
+        let (pass_hash, token_hash) = (secret_hash(PASS_DOMAIN, pass), secret_hash(SESSION_DOMAIN, &token));
+        let made = self.inner.with_ship(ship, |ship| {
+            ship.transact(|conn| {
+                let now = store::now_ms();
+                match store::page_code_take(conn, &pass_hash, now)? {
                     Some((for_agent, device)) if for_agent == agent && store::page_listed(conn, agent)? => {
                         store::page_session_add(conn, &token_hash, agent, device, now, MOST_SESSIONS)?;
                         Ok(true)

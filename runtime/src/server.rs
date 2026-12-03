@@ -16,7 +16,9 @@
 //! that carries a page has an address of its own, `<agent>-0-<ship><suffix>`, which a browser
 //! keeps apart from the ship's and from every other app's. There the server serves that page's
 //! files under a strict policy and a narrow door to that one agent, to a browser holding a
-//! session made for that agent from a one-time code on the ship's own page (see `app_route`).
+//! session made for that agent from a one-time code on the ship's own page, by way of the ship's
+//! check page, which first finds out whether the browser holds a page to its connection
+//! allowlist (see `app_route` and `enter`).
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -72,6 +74,21 @@ pub struct ServerConfig {
     /// kept for everything else: see `download_limit`. Past it a client is told to try again
     /// shortly.
     pub max_downloads: usize,
+    /// What the check page does in a browser that does not pass its check (see `enter`): offer
+    /// "Open anyway" (`Warn`, the default), or open the page only in a browser that passes
+    /// (`Refuse`). Whether a browser passed is the browser's own word about itself, carried by the
+    /// ship's own script: the server does not and cannot check it.
+    pub unsealed_pages: Unsealed,
+}
+
+/// What the check page does in a browser that does not pass its check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unsealed {
+    /// Say so, and offer "Open anyway".
+    #[default]
+    Warn,
+    /// Say so, and open the page only where the check was passed.
+    Refuse,
 }
 
 impl Default for ServerConfig {
@@ -85,6 +102,7 @@ impl Default for ServerConfig {
             max_body_bytes: 1 << 20,
             io_timeout: Duration::from_secs(10),
             max_downloads: 4,
+            unsealed_pages: Unsealed::Warn,
         }
     }
 }
@@ -256,7 +274,7 @@ struct Reply {
 
 impl Reply {
     fn new(status: u16, kind: &str, body: Vec<u8>) -> Reply {
-        // Nothing here is for a shared cache, and nothing here should be put in a frame.
+        // Replies turn shared caching off; each document's own policy says where it may be framed.
         let headers = vec![
             ("Content-Type", kind.to_string()),
             ("Cache-Control", "no-store".to_string()),
@@ -681,6 +699,12 @@ impl App {
     fn ship_origin(&self) -> String {
         origin_of(self.scheme, &self.ship, &self.suffix, self.port)
     }
+
+    /// The app's own origin, built from the checked parts: `http://book-0-zod.localhost:8080`.
+    fn origin(&self) -> String {
+        let label = page::app_label(&self.agent, &self.ship).expect("a checked app has a label");
+        origin_of(self.scheme, &label, &self.suffix, self.port)
+    }
 }
 
 /// An origin from a checked label, the configured suffix and a checked port.
@@ -819,23 +843,58 @@ fn app_links(shared: &Shared, ship: &str, suffix: &str, device: &Device, host: O
 /// browser enforces it.
 pub const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; webrtc 'block'";
 
-/// Sent as `Connection-Allowlist` with every answer whose policy is `PAGE_POLICY`, and with no
-/// other: a browser that enforces it lets the page open connections of any kind to its own
-/// address only, so that it cannot send the browser to another address (by script, link, refresh
-/// or a new window), reach a STUN server or a peer address it names over WebRTC, or have the
-/// browser connect to or look up another host ahead of time. Chrome 158 enforced it in every case
-/// tried, with no special settings; Firefox and Safari were not tried, and by their own trackers
-/// do not have it. It is a draft standard (W3C, "Connection Allowlists"), and it does not
-/// address timing or other side channels. The answers with another policy get none: the door's
-/// and the log routes' (`APP_API_POLICY`) are not pages, and the refused code's page
-/// (`APP_WORDS_POLICY`) links back to the ship's own address and runs no script.
+/// Sent as `Connection-Allowlist` with every answer at an app's address that does not carry a list
+/// of its own (see `with_page_headers`): a browser that enforces it lets the page open connections
+/// of any kind to its own address only, so that it cannot send the browser to another address (by
+/// script, link, refresh or a new window), reach a STUN server or a peer address it names over
+/// WebRTC, or have the browser connect to or look up another host ahead of time. Chrome 158
+/// enforced it in every case tried, with no special settings; Firefox and Safari were not tried,
+/// and by their own trackers do not have it. It is a draft standard (W3C, "Connection
+/// Allowlists"), and it does not address timing or other side channels. Every document at an app's
+/// address shares that address with the app's page, so every answer there carries a list, not
+/// only those with the page policy: this one, or the refused page's (`refused_allowlist`) or the
+/// check page's (`check_allowlist`).
 pub const PAGE_ALLOWLIST: &str = "(response-origin)";
+
+/// The refused page's allowlist: the one address it links to, the ship's own page. `ship_origin`
+/// is built from checked parts (`App::ship_origin`), never from the request as it came.
+fn refused_allowlist(ship_origin: &str) -> String {
+    format!("(\"{ship_origin}/\")")
+}
+
+/// The check page's allowlist: the ship's fixed addresses under `/_ship/check/in/` at the app's own
+/// address, and the ship's own page it links to. Not their twins under `/_ship/check/out/`, which
+/// the check page's policy lets it reach (`check_policy`): only this list may tell the two apart.
+/// Both origins are built from checked parts.
+fn check_allowlist(app_origin: &str, ship_origin: &str) -> String {
+    format!("(\"{app_origin}/_ship/check/in/*\" \"{ship_origin}/\")")
+}
+
+/// The check page's policy: its one script, the ship's own, from its fixed address; fetches and
+/// frames of its own origin, so that the `out` addresses are let through by the policy as much as
+/// the `in` ones are (if the policy itself refused them in the same way, the script could pass
+/// without the allowlist being enforced); its inline style; its one form to its own origin; never
+/// in a frame.
+fn check_policy(app_origin: &str) -> String {
+    format!("default-src 'none'; script-src {app_origin}/_ship/check/in/check.js; connect-src 'self'; frame-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+}
+
+/// The policy of the two documents the check page frames (`/_ship/check/in/frame` and
+/// `/_ship/check/out/frame`): nothing to load or run, and framed only from the app's own address.
+/// They are the only answers at an app's address that may be put in a frame.
+const CHECK_FRAME_POLICY: &str = "default-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+
+/// The check page's script, served byte for byte at `/_ship/check/in/check.js`. An ES module: it
+/// exports the verdict, a pure function of what the five steps saw, and runs the check only where
+/// there is a `document`, so that a test under Node imports the very bytes served.
+const CHECK_JS: &str = include_str!("page_check.js");
 
 /// What the door's and the log routes' answers carry at an app's address: the file routes' policy
 /// (nothing to run or show as a page), and never in a frame.
 const APP_API_POLICY: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
 
-/// The policy of the server's own words at an app's address (a refused code's page).
+/// The policy of the server's own words at an app's address (the refused page, for a code or a
+/// pass that did not open the page).
 const APP_WORDS_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 
 /// The cookie an app's page holds its session in, at the app's own address only; behind TLS
@@ -871,26 +930,27 @@ fn cookies_named(request: &Request, name: &str, every_field: bool) -> Vec<String
 }
 
 /// Every answer at an app's address: the page's policy unless the answer has its own, never in a
-/// frame whatever its policy, a window of its own (`Cross-Origin-Opener-Policy`), and no address
-/// passed on when it is left; and, exactly once, the connection allowlist when its policy is the
-/// page's (`PAGE_ALLOWLIST`), whoever set that policy.
+/// frame unless its policy says where from (only the check page's two frames do), a window of its
+/// own (`Cross-Origin-Opener-Policy`), and no address passed on when it is left; and exactly one
+/// connection allowlist: the one the answer set itself, where it knows its kind (the check page,
+/// the refused page), and `PAGE_ALLOWLIST` on every other.
 fn with_page_headers(mut reply: Reply) -> Reply {
     // Header names are compared without regard to case, as HTTP compares them.
     let named = |name: &str, wanted: &str| name.eq_ignore_ascii_case(wanted);
     if !reply.headers.iter().any(|(name, _)| named(name, "Content-Security-Policy")) {
         reply = reply.with("Content-Security-Policy", PAGE_POLICY);
     }
-    // Whatever policy an answer carries, it is never put in a frame.
+    // Whatever policy an answer carries, it is never put in a frame unless it says where from.
     for (name, value) in reply.headers.iter_mut() {
         if named(name, "Content-Security-Policy") && !value.contains("frame-ancestors") {
             value.push_str("; frame-ancestors 'none'");
         }
     }
-    let paged = reply.headers.iter().any(|(name, value)| named(name, "Content-Security-Policy") && value == PAGE_POLICY);
+    // The first list the answer set is kept, and only that one; an answer with none is given the
+    // page's.
+    let own = reply.headers.iter().find(|(name, _)| named(name, "Connection-Allowlist")).map(|(_, value)| value.clone());
     reply.headers.retain(|(name, _)| !named(name, "Referrer-Policy") && !named(name, "Connection-Allowlist"));
-    if paged {
-        reply = reply.with("Connection-Allowlist", PAGE_ALLOWLIST);
-    }
+    reply = reply.with("Connection-Allowlist", own.unwrap_or_else(|| PAGE_ALLOWLIST.to_string()));
     reply.with("Cross-Origin-Opener-Policy", "same-origin").with("Referrer-Policy", "no-referrer")
 }
 
@@ -912,7 +972,8 @@ fn page_cookie(shared: &Shared, token: &str) -> String {
 /// The methods an address of an app's own takes, for those under `/_ship/`.
 fn allowed_app(parts: &[&str]) -> Option<&'static str> {
     match parts {
-        ["_ship", "enter"] | ["_ship", "leave"] => Some("POST"),
+        ["_ship", "enter"] | ["_ship", "leave"] | ["_ship", "check", "in", "open"] => Some("POST"),
+        ["_ship", "check", "in", "check.js" | "fetch" | "frame"] | ["_ship", "check", "out", "fetch" | "frame"] => Some("GET"),
         ["_ship", "api", _, "log", "entries" | "checkpoint"] => Some("GET"),
         ["_ship", "api", _, _] => Some("POST"),
         _ => None,
@@ -925,10 +986,14 @@ fn allowed_app(parts: &[&str]) -> Option<&'static str> {
 ///
 /// - An `Authorization` header is refused outright (401): a token is no credential here.
 /// - Under `/_ship/` (its first part compared without regard to case): `POST /_ship/enter`,
-///   `POST /_ship/leave`, `POST /_ship/api/<interface>/<method>` and `GET
+///   `POST /_ship/leave`, `POST /_ship/check/in/open`, the check page's five `GET` addresses
+///   (`check_answer`), `POST /_ship/api/<interface>/<method>` and `GET
 ///   /_ship/api/<interface>/log/entries` and `.../log/checkpoint`, each refused with 405 for
 ///   another method; any other address there is 404.
 /// - `POST /_ship/enter` takes a code from the ship's own page (`enter`), and needs no session.
+/// - The check page's five fixed answers need no session, and hold nothing of the ship.
+/// - `POST /_ship/check/in/open` takes a pass from the check page (`open`), and needs no session;
+///   with a `Sec-Fetch-Site` header it must say `same-origin`, and with none the pass is the proof.
 /// - Everything else needs a session of this agent's page, from a `ship_page` cookie, for an
 ///   agent that still has a page: without one a `GET` of a page's address is sent to the ship's
 ///   own page to be opened from there (303), and anything else is 401. A request other than
@@ -958,6 +1023,13 @@ fn app_route(shared: &Shared, request: &mut Request, app: &App, path: &str, quer
     }
     if parts.as_slice() == ["_ship", "enter"] {
         return enter(shared, request, app);
+    }
+    // The check page's fixed answers, the same with a session or without, for any app's address.
+    if let Some(fixed) = check_answer(&parts) {
+        return fixed;
+    }
+    if parts.as_slice() == ["_ship", "check", "in", "open"] {
+        return open(shared, request, app);
     }
 
     let browsing = method == "GET" && !reserved;
@@ -1059,43 +1131,169 @@ fn page_file(files: &page::Files, parts: &[&str]) -> Reply {
     }
 }
 
-/// `POST /_ship/enter` at an app's address: a code from the ship's own page, traded for a session
-/// of this agent's page. The code is the proof: the ship put it only into its own page, for a
-/// signed-in device, and it is 128 random bits, good once and for two minutes. So nothing else is
-/// looked at: not `Sec-Fetch-Site`, `Origin` or `Referer` (to a browser the ship's address and an
-/// app's are two sites under `.localhost` or a suffix on the public suffix list, and a form from
-/// the ship's page then arrives as from another site), and no cookie. Its body is a form holding
-/// the code and nothing else. The code must be one the ship made for this agent, unused, in time,
-/// for a device still signed in (`Runtime::page_enter`); anything else is 403 with plain words and
-/// a link back to the ship's page. A good code is answered 200 with a small page at the app's own
-/// address that sets the session's cookie and goes on to `/` by itself (a refresh, and a link):
-/// the request that follows starts from the app's own page, so the browser sends a `SameSite=Strict`
-/// cookie with it, where it would not on a redirect at the end of a request from another site.
+/// `POST /_ship/enter` at an app's address: a code from the ship's own page, traded for a pass to
+/// this agent's page, which `open` then trades for a session. The code is the proof: the ship put
+/// it only into its own page, for a signed-in device, and it is 128 random bits, good once and for
+/// two minutes. So nothing else is looked at: not `Sec-Fetch-Site`, `Origin` or `Referer` (to a
+/// browser the ship's address and an app's are two sites under `.localhost` or a suffix on the
+/// public suffix list, and a form from the ship's page then arrives as from another site), and no
+/// cookie. It is the one full exception to the rule that a request at an app's address other than
+/// `GET` must show it came from the app's own page (`open` is held to it wherever the browser says
+/// where the request came from). Its body is a form holding the code and nothing else. The code must
+/// be one the ship made for this agent, unused, in time, for a device still signed in
+/// (`Runtime::page_enter`); anything else is the refused page (`refused_page`). A good code opens no
+/// session yet: it is answered 200 with the check page (`check_page`), which holds a pass for the
+/// same agent and device, and sets no cookie.
 fn enter(shared: &Shared, request: &Request, app: &App) -> Reply {
-    let ship_origin = app.ship_origin();
-    let refused = |why: &str| {
-        let content = format!(
-            "<h1>This page did not open</h1><p>{why}</p><p><a href=\"{origin}/\">Back to ~{ship}</a>, to open it from there.</p>",
-            why = escape(why),
-            origin = escape(&ship_origin),
-            ship = escape(&app.ship),
-        );
-        Reply::new(403, "text/html; charset=utf-8", page("This page did not open", &content).into_bytes()).with("Content-Security-Policy", APP_WORDS_POLICY)
-    };
-    let form = request.header("Content-Type").is_some_and(|kind| kind.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"));
     let body = std::str::from_utf8(&request.body).unwrap_or_default();
     let code = match body.split_once('=') {
-        Some(("code", code)) if form && !code.contains('&') => code,
-        _ => return refused("It was not opened with a form from the ship's own page."),
+        Some(("code", code)) if is_form(request) && !code.contains('&') => code,
+        _ => return refused_page(app, "It was not opened with a form from the ship's own page."),
     };
     match shared.runtime.page_enter(&app.ship, &app.agent, code) {
-        Ok(Some(token)) => Reply::new(200, "text/html; charset=utf-8", arrival_page(&app.agent).into_bytes()).with("Set-Cookie", page_cookie(shared, &token)),
-        Ok(None) => refused("The code it was opened with does not open this page: it was used already, its two minutes are up, it is for another app, or the device it was made for has signed out."),
+        Ok(Some(pass)) => check_page(shared, app, &pass),
+        Ok(None) => refused_page(app, "The code it was opened with does not open this page: it was used already, its two minutes are up, it is for another app, or the device it was made for has signed out."),
         Err(error) => failure(error),
     }
 }
 
-/// The page a good code is answered with, at the app's own address: no script, a refresh that
+/// Whether a request's body is sent as a form.
+fn is_form(request: &Request) -> bool {
+    request.header("Content-Type").is_some_and(|kind| kind.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+}
+
+/// The server's own words at an app's address when a page did not open (a refused code or pass):
+/// 403, plain words, and a link back to the ship's own page, which is the one address its
+/// allowlist names (`refused_allowlist`). No script.
+fn refused_page(app: &App, why: &str) -> Reply {
+    let ship_origin = app.ship_origin();
+    let content = format!(
+        "<h1>This page did not open</h1><p>{why}</p><p><a href=\"{origin}/\">Back to ~{ship}</a>, to open it from there.</p>",
+        why = escape(why),
+        origin = escape(&ship_origin),
+        ship = escape(&app.ship),
+    );
+    Reply::new(403, "text/html; charset=utf-8", page("This page did not open", &content).into_bytes())
+        .with("Content-Security-Policy", APP_WORDS_POLICY)
+        .with("Connection-Allowlist", refused_allowlist(&ship_origin))
+}
+
+/// The check page, the ship's own, at the app's address, holding `pass`. Before the app's page runs,
+/// it finds out whether this browser holds a page to the list of addresses in its
+/// `Connection-Allowlist` (`check_allowlist`): its script, the ship's own (`CHECK_JS`), fetches and
+/// frames one address the list names and one it does not, each at the app's own origin. Only when
+/// every named one answers and every unnamed one is kept out does the script send the pass on by
+/// itself, with `sealed=1`, and the page opens with no click. Otherwise the page stays and says so.
+/// What shows when is `CHECK_STYLE`'s: the words are visible by themselves, and only hidden for a
+/// while, with "Checking this browser." in their place. Under `Unsealed::Warn` it offers "Open
+/// anyway" (the form, with `sealed=0`); under `Refuse` a sentence stands in its place. It links
+/// back to the ship's own page. No cookie is set here.
+fn check_page(shared: &Shared, app: &App, pass: &str) -> Reply {
+    let (app_origin, ship_origin) = (app.origin(), app.ship_origin());
+    let html = check_page_html(&app.agent, &app.ship, &ship_origin, pass, shared.cfg.unsealed_pages);
+    Reply::new(200, "text/html; charset=utf-8", html.into_bytes())
+        .with("Content-Security-Policy", check_policy(&app_origin))
+        .with("Connection-Allowlist", check_allowlist(&app_origin, &ship_origin))
+}
+
+/// What the check page shows, and when. The words are visible by themselves; an animation hides
+/// them for a while and then lets go, so with animations off they show at once. The line
+/// "Checking this browser." is the mirror: hidden by itself, shown by the same while, in the place
+/// of the words' first line. The while is one second, so that with script off the words show after
+/// a second; a script that starts later than that may still pass after the words have shown. The
+/// script marks the page as being checked (`checking`) when it starts, which gives both a fresh
+/// animation, of another name, of 26 seconds from that moment: five steps of 5 seconds, and one
+/// more, long enough for every verdict, and still an end the style alone reaches if the script
+/// stops. (Changing only the duration would keep the first animation's start.) When it opens the
+/// page by itself the script sets `sealed=1` and disables the button where there is one. An unnamed
+/// address seen to answer shows the "does not" words at once, and they stay. Otherwise an unknown
+/// verdict or a failed check shows the "could not check" words when the check ends. Either way the
+/// script marks the page as checked (`checked`), and the words show at once.
+const CHECK_STYLE: &str = ".check{position:relative}#checking{position:absolute;top:0;left:0;margin:0;visibility:hidden;animation:ship-check-showing 1s step-end}\
+#words{animation:ship-check-hiding 1s step-end}.checking #checking{animation:ship-check-showing-while-checked 26s step-end}\
+.checking #words{animation:ship-check-hiding-while-checked 26s step-end}.checked #checking,.checked #words{animation:none}\
+@keyframes ship-check-hiding{from,to{visibility:hidden}}@keyframes ship-check-showing{from,to{visibility:visible}}\
+@keyframes ship-check-hiding-while-checked{from,to{visibility:hidden}}@keyframes ship-check-showing-while-checked{from,to{visibility:visible}}";
+
+fn check_page_html(agent: &str, ship: &str, ship_origin: &str, pass: &str, unsealed: Unsealed) -> String {
+    let inputs = format!("<input type=\"hidden\" name=\"pass\" value=\"{}\"><input type=\"hidden\" name=\"sealed\" value=\"0\">", escape(pass));
+    let choice = match unsealed {
+        Unsealed::Warn => format!("<form id=\"open\" method=\"post\" action=\"/_ship/check/in/open\">{inputs}<button type=\"submit\">Open anyway</button></form>"),
+        Unsealed::Refuse => format!("<form id=\"open\" method=\"post\" action=\"/_ship/check/in/open\">{inputs}</form><p>This ship opens a page only in a browser that passes this check.</p>"),
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Opening {agent}</title><style>{STYLE}{CHECK_STYLE}</style><script type=\"module\" src=\"/_ship/check/in/check.js\"></script></head>\
+         <body><h1>Opening {agent}</h1><div class=\"check\"><p id=\"checking\">Checking this browser.</p><div id=\"words\">\
+         <p id=\"unknown\">Your ship could not check whether this browser stops this page from sending what you see here to other places.</p>\
+         <p id=\"unsealed\" hidden>This browser does not stop this page from sending what you see here to other places.</p>\
+         <p>Your ship asks every browser to do that, and recent versions of Chrome do. If you open the page here it can still use only this one app on your ship, but it could pass on what it learns.</p>\
+         {choice}<p><a href=\"{origin}/\">Back to ~{ship}</a></p></div></div></body></html>",
+        agent = escape(agent),
+        ship = escape(ship),
+        origin = escape(ship_origin),
+    )
+}
+
+/// The check page's five fixed answers, for a `GET` of their addresses, at any app's address,
+/// with a session or without: the same bytes every time, holding nothing of the ship (no slot, no
+/// storage). Its script; `in` and `out` as plain text; and an empty document titled `in` or `out`,
+/// which may be framed from the app's own address alone (`CHECK_FRAME_POLICY`).
+fn check_answer(parts: &[&str]) -> Option<Reply> {
+    let frame = |word: &str| {
+        let body = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{word}</title></head><body></body></html>");
+        Reply::new(200, "text/html; charset=utf-8", body.into_bytes()).with("Content-Security-Policy", CHECK_FRAME_POLICY)
+    };
+    match parts {
+        ["_ship", "check", "in", "check.js"] => Some(Reply::new(200, "text/javascript; charset=utf-8", CHECK_JS.as_bytes().to_vec()).with("Content-Security-Policy", APP_API_POLICY)),
+        ["_ship", "check", side @ ("in" | "out"), "fetch"] => Some(Reply::text(200, side).with("Content-Security-Policy", APP_API_POLICY)),
+        ["_ship", "check", side @ ("in" | "out"), "frame"] => Some(frame(side)),
+        _ => None,
+    }
+}
+
+/// `POST /_ship/check/in/open` at an app's address: the pass from the check page, traded for a
+/// session of this agent's page. Every browser that says where a request came from is held to the
+/// app's own page; a browser that does not say is not shut out, and there the pass is the proof, as
+/// the code is at `enter`. So: a request with `Sec-Fetch-Site` must say `same-origin` in every such
+/// field, or it is 403 and the pass is not looked at (it stays good); a request with none is taken on its pass
+/// alone, and its `Origin`, `Referer` and cookies are not looked at (the check page says
+/// `no-referrer`, so a form from it says `Origin: null` there, and `Origin` proves nothing either
+/// way). The pass is 128 random bits the ship put only into its own check page, for one agent and
+/// device, good once and for ten minutes. Its body is exactly `pass=<32 hexadecimal
+/// digits>&sealed=<0|1>`, sent as a form; any other spelling is the refused page, and the pass is
+/// not looked at. `sealed` is the browser's own word, carried by the ship's script: under
+/// `Unsealed::Refuse`, `sealed=0` is the refused page before the pass is looked at, and makes no
+/// session. Then the pass is used up by the exchange (`Runtime::page_open`), at this agent's address
+/// or another's of the same ship, and opens the page only if the ship made it for this agent, it is
+/// in time, and its device is still signed in. A good pass is answered 200 with a small page at the
+/// app's own address that sets the session's cookie and goes on to `/` by itself (a refresh, and a
+/// link): the request that follows starts from the app's own page, so the browser sends a
+/// `SameSite=Strict` cookie with it. Anything else is the refused page.
+fn open(shared: &Shared, request: &Request, app: &App) -> Reply {
+    // Every `Sec-Fetch-Site` field is looked at: one that says anything but `same-origin` is enough.
+    let elsewhere = request.headers.iter().any(|(name, site)| name.eq_ignore_ascii_case("Sec-Fetch-Site") && !site.eq_ignore_ascii_case("same-origin"));
+    if elsewhere {
+        return Reply::text(403, "this request did not come from the app's own page");
+    }
+    let body = std::str::from_utf8(&request.body).unwrap_or_default();
+    let shaped = body.strip_prefix("pass=").and_then(|rest| rest.split_once("&sealed=")).filter(|(pass, sealed)| {
+        pass.len() == 32 && pass.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && matches!(*sealed, "0" | "1")
+    });
+    let Some((pass, sealed)) = shaped.filter(|_| is_form(request)) else {
+        return refused_page(app, "It was not opened with the form on the ship's check page.");
+    };
+    if sealed == "0" && shared.cfg.unsealed_pages == Unsealed::Refuse {
+        return refused_page(app, "This ship opens a page only in a browser that passes its check.");
+    }
+    match shared.runtime.page_open(&app.ship, &app.agent, pass) {
+        Ok(Some(token)) => Reply::new(200, "text/html; charset=utf-8", arrival_page(&app.agent).into_bytes()).with("Set-Cookie", page_cookie(shared, &token)),
+        Ok(None) => refused_page(app, "The pass it was opened with does not open this page: it was used already, its ten minutes are up, it is for another app, or the device it was made for has signed out."),
+        Err(error) => failure(error),
+    }
+}
+
+/// The page a good pass is answered with, at the app's own address: no script, a refresh that
 /// goes on to `/` at once, and a link to press if it does not.
 fn arrival_page(agent: &str) -> String {
     format!(
@@ -2338,27 +2536,40 @@ mod tests {
         reply.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("Content-Security-Policy")).map(|(_, value)| value.as_str()).collect()
     }
 
-    /// The allowlist goes with the page policy and nothing else, exactly once, whether the page
-    /// policy was set before (as `page_file` sets it) or added here, and whatever the reply held.
+    /// Exactly one allowlist on every answer at an app's address: the one the answer set itself,
+    /// where it set one (the first, if it set more), and the page's on every other, whatever its
+    /// policy; names in any case.
     #[test]
-    fn the_allowlist_goes_with_the_page_policy_alone_and_once() {
+    fn every_answer_at_an_app_address_leaves_with_exactly_one_allowlist() {
         let set = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", PAGE_POLICY));
         let added = with_page_headers(Reply::text(200, "x"));
-        let doubled = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", PAGE_POLICY).with("Connection-Allowlist", "*"));
-        // Names in another case are the same names: the lower-case allowlist is taken away, and a
-        // lower-case page policy is looked for and found.
-        let lower = with_page_headers(Reply::text(200, "x").with("content-security-policy", PAGE_POLICY).with("connection-allowlist", "*"));
-        for reply in [&set, &added, &doubled, &lower] {
+        for reply in [&set, &added] {
             assert_eq!(policies(reply), [PAGE_POLICY]);
             assert_eq!(allowlists(reply), [PAGE_ALLOWLIST]);
         }
-        for policy in [APP_API_POLICY, APP_WORDS_POLICY, "default-src 'none'"] {
-            let other = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", policy).with("Connection-Allowlist", PAGE_ALLOWLIST));
-            assert!(allowlists(&other).is_empty(), "{policy}");
-            let lower = with_page_headers(Reply::text(200, "x").with("CONTENT-SECURITY-POLICY", policy).with("connection-ALLOWLIST", PAGE_ALLOWLIST));
-            assert!(allowlists(&lower).is_empty(), "{policy}");
+        for policy in [APP_API_POLICY, APP_WORDS_POLICY, CHECK_FRAME_POLICY, "default-src 'none'"] {
+            let bare = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", policy));
+            assert_eq!(allowlists(&bare), [PAGE_ALLOWLIST], "{policy}");
+            let own = with_page_headers(Reply::text(200, "x").with("Content-Security-Policy", policy).with("Connection-Allowlist", "(\"http://zod.localhost/\")"));
+            assert_eq!(allowlists(&own), ["(\"http://zod.localhost/\")"], "{policy}");
+            let lower = with_page_headers(Reply::text(200, "x").with("CONTENT-SECURITY-POLICY", policy).with("connection-ALLOWLIST", "(\"a\")").with("Connection-Allowlist", "(\"b\")"));
+            assert_eq!(allowlists(&lower), ["(\"a\")"], "{policy}");
         }
         assert_eq!(PAGE_ALLOWLIST, "(response-origin)");
+    }
+
+    /// A server's shared state, not listening, for `rt` under `cfg`.
+    fn shared_of(rt: Arc<Runtime>, cfg: ServerConfig) -> Shared {
+        Shared {
+            runtime: rt,
+            cfg,
+            stop: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
+            downloading: AtomicUsize::new(0),
+            fetching: AtomicUsize::new(0),
+            open: Mutex::new(HashMap::new()),
+            next: AtomicUsize::new(0),
+        }
     }
 
     /// A server's shared state, not listening, before a runtime holding `~zod` with the guestbook
@@ -2378,27 +2589,34 @@ mod tests {
         let code = rt.new_signin_code("~zod", Duration::from_secs(60)).unwrap();
         let (token, device) = rt.sign_in_once("~zod", &code, "a browser").unwrap();
         let codes = rt.page_codes("~zod", device.id, &["book".to_string()]).unwrap();
-        let session = rt.page_enter("~zod", "book", codes[0].as_deref().unwrap()).unwrap().unwrap();
+        let pass = rt.page_enter("~zod", "book", codes[0].as_deref().unwrap()).unwrap().unwrap();
+        let session = rt.page_open("~zod", "book", &pass).unwrap().unwrap();
         let cfg = ServerConfig { ship_host_suffix: Some(".localhost".into()), ..ServerConfig::default() };
-        let shared = Shared {
-            runtime: rt,
-            cfg,
-            stop: AtomicBool::new(false),
-            waiting: AtomicUsize::new(0),
-            downloading: AtomicUsize::new(0),
-            fetching: AtomicUsize::new(0),
-            open: Mutex::new(HashMap::new()),
-            next: AtomicUsize::new(0),
-        };
-        (shared, token, session, device.id)
+        (shared_of(rt, cfg), token, session, device.id)
     }
 
-    /// Rules 1 and 2 of sealed pages, over every kind of reply `app_route` and `enter` give, and
-    /// a sample of the ship's own: at an app's address, a reply with the page policy carries the
-    /// allowlist exactly once and every other reply none; at a ship's own address none does; and
-    /// the refused code's page still links back to the ship and has none.
+    /// A refusal `read_request` makes of `raw`, sent whole on a connection of its own.
+    fn refused_before_routing(shared: &Shared, raw: &[u8]) -> Reply {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server_side, _) = listener.accept().unwrap();
+        client.write_all(raw).unwrap();
+        let mut head_only = false;
+        match read_request(shared, &mut server_side, Instant::now() + Duration::from_secs(5), &mut head_only) {
+            Err(Some(reply)) => reply,
+            Err(None) => panic!("no answer"),
+            Ok(_) => panic!("taken"),
+        }
+    }
+
+    /// Rule U of the browser check, over every kind of answer at an app's address (a page's files,
+    /// the arrival page, the check page, its five fixed answers, the door, the log routes, each
+    /// refusal, 401, 403, 404, 405, and refusals made before routing that are given the app's
+    /// headers): exactly one allowlist, with the value for its kind (the check page's own, the
+    /// refused page's own, and `(response-origin)` on every other), beside the policy for its kind.
+    /// None at a ship's own address, nor at a host that is no app's.
     #[test]
-    fn every_reply_with_the_page_policy_carries_the_allowlist_and_no_other_does() {
+    fn every_answer_at_an_app_address_carries_exactly_one_allowlist_for_its_kind() {
         /// A directory removed however the test ends.
         struct Gone(std::path::PathBuf);
         impl Drop for Gone {
@@ -2410,55 +2628,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(&dir.0).unwrap();
         let (shared, token, session, device) = paged(&dir.0);
-        let send = |host: &str, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]| -> Reply {
+        let refusing = shared_of(shared.runtime.clone(), ServerConfig { unsealed_pages: Unsealed::Refuse, ..shared.cfg.clone() });
+        let send_to = |shared: &Shared, host: &str, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]| -> Reply {
             let mut all = vec![("Host".to_string(), host.to_string())];
             all.extend(headers.iter().map(|(name, value)| (name.to_string(), value.to_string())));
             let mut request = Request { method: method.into(), url: url.into(), headers: all, body: body.to_vec() };
             let (mut streamed, mut after) = (None, None);
-            respond_whole(&shared, &mut request, &mut streamed, &mut after)
+            respond_whole(shared, &mut request, &mut streamed, &mut after)
         };
+        let send = |host: &str, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]| send_to(&shared, host, method, url, headers, body);
         let app = "book-0-zod.localhost:8080";
         let cookie = format!("ship_page={session}");
         let own = [("Cookie", cookie.as_str()), ("Sec-Fetch-Site", "same-origin"), ("Content-Type", "application/json")];
         let form = [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "cross-site")];
+        let from_check = [("Content-Type", "application/x-www-form-urlencoded"), ("Sec-Fetch-Site", "same-origin")];
         let code = || shared.runtime.page_codes("~zod", device, &["book".to_string()]).unwrap()[0].clone().unwrap();
-        // Each reply with the status and the exact policy it must have.
-        let at_app: Vec<(&str, Reply, u16, &str)> = vec![
-            ("a page file", send(app, "GET", "/index.html", &[("Cookie", &cookie)], b""), 200, PAGE_POLICY),
-            ("the index for a route", send(app, "GET", "/a/route", &[("Cookie", &cookie)], b""), 200, PAGE_POLICY),
-            ("a file that is not there", send(app, "GET", "/missing.png", &[("Cookie", &cookie)], b""), 404, PAGE_POLICY),
-            ("a page with no session", send(app, "GET", "/", &[], b""), 303, PAGE_POLICY),
-            ("a page of an app with no page", send("counter-0-zod.localhost:8080", "GET", "/", &[("Cookie", &cookie)], b""), 303, PAGE_POLICY),
-            ("a page of an agent not installed", send("nothing-0-zod.localhost:8080", "GET", "/", &[], b""), 303, PAGE_POLICY),
-            ("a call with no session", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Content-Type", "application/json")], b"{}"), 401, PAGE_POLICY),
-            ("a token", send(app, "GET", "/", &[("Authorization", &format!("Bearer {token}"))], b""), 401, PAGE_POLICY),
-            ("a service worker", send(app, "GET", "/sw.js", &[("Cookie", &cookie), ("Service-Worker", "script")], b""), 403, PAGE_POLICY),
-            ("an address that is not text", send(app, "GET", "/%ff", &[("Cookie", &cookie)], b""), 400, PAGE_POLICY),
-            ("a method not taken", send(app, "GET", "/_ship/enter", &[], b""), 405, PAGE_POLICY),
-            ("no route under _ship", send(app, "GET", "/_ship/nothing", &[("Cookie", &cookie)], b""), 404, PAGE_POLICY),
-            ("a call from elsewhere", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Cookie", &cookie), ("Sec-Fetch-Site", "cross-site"), ("Content-Type", "application/json")], b"{}"), 403, PAGE_POLICY),
-            ("a call", send(app, "POST", "/_ship/api/guestbook/Lookup", &own, b"{}"), 200, APP_API_POLICY),
-            ("a call that fails", send(app, "POST", "/_ship/api/guestbook/Nothing", &own, b"{}"), 404, APP_API_POLICY),
-            ("a call that is not JSON", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")], b"{}"), 415, APP_API_POLICY),
-            ("a log's entries", send(app, "GET", "/_ship/api/guestbook/log/entries?after=0", &[("Cookie", &cookie)], b""), 200, APP_API_POLICY),
-            ("a log's checkpoint", send(app, "GET", "/_ship/api/guestbook/log/checkpoint", &[("Cookie", &cookie)], b""), 204, APP_API_POLICY),
-            ("a good code", send(app, "POST", "/_ship/enter", &form, format!("code={}", code()).as_bytes()), 200, PAGE_POLICY),
-            ("a code not good", send(app, "POST", "/_ship/enter", &form, b"code=0123"), 403, APP_WORDS_POLICY),
-            ("a code not in a form", send(app, "POST", "/_ship/enter", &[], format!("code={}", code()).as_bytes()), 403, APP_WORDS_POLICY),
-            ("leaving", send(app, "POST", "/_ship/leave", &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")], b""), 204, PAGE_POLICY),
+        let pass = || shared.runtime.page_enter("~zod", "book", &code()).unwrap().unwrap();
+        let (app_origin, ship_origin) = ("http://book-0-zod.localhost:8080", "http://zod.localhost:8080");
+        let check_policy = check_policy(app_origin);
+        let check_list = check_allowlist(app_origin, ship_origin);
+        let refused_list = refused_allowlist(ship_origin);
+        assert_eq!(check_list, "(\"http://book-0-zod.localhost:8080/_ship/check/in/*\" \"http://zod.localhost:8080/\")");
+        assert_eq!(refused_list, "(\"http://zod.localhost:8080/\")");
+        let early = |raw: &str| refused_before_routing(&shared, raw.as_bytes());
+        // Each reply with the status, the exact policy and the exact allowlist it must have.
+        let at_app: Vec<(&str, Reply, u16, &str, &str)> = vec![
+            ("a page file", send(app, "GET", "/index.html", &[("Cookie", &cookie)], b""), 200, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("the index for a route", send(app, "GET", "/a/route", &[("Cookie", &cookie)], b""), 200, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a file that is not there", send(app, "GET", "/missing.png", &[("Cookie", &cookie)], b""), 404, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a page with no session", send(app, "GET", "/", &[], b""), 303, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a page of an app with no page", send("counter-0-zod.localhost:8080", "GET", "/", &[("Cookie", &cookie)], b""), 303, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a page of an agent not installed", send("nothing-0-zod.localhost:8080", "GET", "/", &[], b""), 303, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a call with no session", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Content-Type", "application/json")], b"{}"), 401, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a token", send(app, "GET", "/", &[("Authorization", &format!("Bearer {token}"))], b""), 401, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a service worker", send(app, "GET", "/sw.js", &[("Cookie", &cookie), ("Service-Worker", "script")], b""), 403, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("an address that is not text", send(app, "GET", "/%ff", &[("Cookie", &cookie)], b""), 400, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a method not taken", send(app, "GET", "/_ship/enter", &[], b""), 405, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a method not taken by open", send(app, "GET", "/_ship/check/in/open", &[], b""), 405, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a method not taken by a fixed answer", send(app, "POST", "/_ship/check/out/fetch", &[], b""), 405, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("no route under _ship", send(app, "GET", "/_ship/nothing", &[("Cookie", &cookie)], b""), 404, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("no route under _ship/check", send(app, "GET", "/_ship/check/out/check.js", &[], b""), 404, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a call from elsewhere", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Cookie", &cookie), ("Sec-Fetch-Site", "cross-site"), ("Content-Type", "application/json")], b"{}"), 403, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a call", send(app, "POST", "/_ship/api/guestbook/Lookup", &own, b"{}"), 200, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("a call that fails", send(app, "POST", "/_ship/api/guestbook/Nothing", &own, b"{}"), 404, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("a call that is not JSON", send(app, "POST", "/_ship/api/guestbook/Lookup", &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")], b"{}"), 415, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("a log's entries", send(app, "GET", "/_ship/api/guestbook/log/entries?after=0", &[("Cookie", &cookie)], b""), 200, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("a log's checkpoint", send(app, "GET", "/_ship/api/guestbook/log/checkpoint", &[("Cookie", &cookie)], b""), 204, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("a good code: the check page", send(app, "POST", "/_ship/enter", &form, format!("code={}", code()).as_bytes()), 200, &check_policy, &check_list),
+            ("a code not good", send(app, "POST", "/_ship/enter", &form, b"code=0123"), 403, APP_WORDS_POLICY, &refused_list),
+            ("a code not in a form", send(app, "POST", "/_ship/enter", &[], format!("code={}", code()).as_bytes()), 403, APP_WORDS_POLICY, &refused_list),
+            ("the script", send(app, "GET", "/_ship/check/in/check.js", &[], b""), 200, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("in as text", send(app, "GET", "/_ship/check/in/fetch?v=unknown", &[], b""), 200, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("out as text", send(app, "GET", "/_ship/check/out/fetch", &[("Cookie", &cookie)], b""), 200, APP_API_POLICY, PAGE_ALLOWLIST),
+            ("the in frame", send(app, "GET", "/_ship/check/in/frame", &[], b""), 200, CHECK_FRAME_POLICY, PAGE_ALLOWLIST),
+            ("the out frame", send(app, "GET", "/_ship/check/out/frame", &[], b""), 200, CHECK_FRAME_POLICY, PAGE_ALLOWLIST),
+            ("a good pass: the arrival page", send(app, "POST", "/_ship/check/in/open", &from_check, format!("pass={}&sealed=1", pass()).as_bytes()), 200, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a pass not good", send(app, "POST", "/_ship/check/in/open", &from_check, format!("pass={}&sealed=1", "0".repeat(32)).as_bytes()), 403, APP_WORDS_POLICY, &refused_list),
+            ("a pass in another spelling", send(app, "POST", "/_ship/check/in/open", &from_check, format!("sealed=1&pass={}", pass()).as_bytes()), 403, APP_WORDS_POLICY, &refused_list),
+            ("a pass from elsewhere", send(app, "POST", "/_ship/check/in/open", &form, format!("pass={}&sealed=1", pass()).as_bytes()), 403, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a pass not checked, refused", send_to(&refusing, app, "POST", "/_ship/check/in/open", &from_check, format!("pass={}&sealed=0", pass()).as_bytes()), 403, APP_WORDS_POLICY, &refused_list),
+            ("leaving", send(app, "POST", "/_ship/leave", &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")], b""), 204, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a body sent without a length, before routing", early("POST /_ship/api/guestbook/Lookup HTTP/1.1\r\nHost: book-0-zod.localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n"), 501, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("two lengths, before routing", early("POST /_ship/check/in/open HTTP/1.1\r\nHost: book-0-zod.localhost:8080\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"), 400, PAGE_POLICY, PAGE_ALLOWLIST),
+            ("a body too large, before routing", early("POST /_ship/enter HTTP/1.1\r\nHost: book-0-zod.localhost:8080\r\nContent-Length: 99999999999\r\n\r\n"), 413, PAGE_POLICY, PAGE_ALLOWLIST),
         ];
-        for (what, reply, status, policy) in &at_app {
+        for (what, reply, status, policy, allowlist) in &at_app {
             let checkpoint = *what == "a log's checkpoint";
             assert!(reply.status == *status || checkpoint && reply.status == 200, "{what}: {}", reply.status);
             assert_eq!(policies(reply), [*policy], "{what}");
-            let expected: &[&str] = if *policy == PAGE_POLICY { &[PAGE_ALLOWLIST] } else { &[] };
-            assert_eq!(allowlists(reply), expected, "{what}");
+            assert_eq!(allowlists(reply), [*allowlist], "{what}");
         }
-        // The refused code's page links back to the ship's own page, has no script, and no allowlist.
-        for (what, reply, ..) in at_app.iter().filter(|(what, ..)| what.starts_with("a code not")) {
-            assert_eq!(policies(reply), [APP_WORDS_POLICY], "{what}");
+        // The refused page links back to the ship's own page, the address its list names, and has
+        // no script; so does the check page, whose only script is the ship's own at its fixed address.
+        for (what, reply, ..) in at_app.iter().filter(|(_, reply, _, policy, _)| *policy == APP_WORDS_POLICY || reply.headers.iter().any(|(_, value)| *value == check_policy)) {
             let words = String::from_utf8_lossy(&reply.body);
-            assert!(words.contains("<a href=\"http://zod.localhost:8080/\">Back to ~zod</a>") && !words.contains("<script"), "{what}");
+            assert!(words.contains("<a href=\"http://zod.localhost:8080/\">Back to ~zod</a>"), "{what}");
+            let scripts = words.matches("<script").count();
+            let expected = usize::from(*policy_of(reply) == check_policy);
+            assert_eq!(scripts, expected, "{what}");
         }
         // The ship's own address, and hosts that are no app's (a ship this server does not hold, a
         // port that is not a number): never an allowlist.
@@ -2468,17 +2715,119 @@ mod tests {
             send("zod.localhost:8080", "GET", "/signin", &[], b""),
             send("zod.localhost:8080", "GET", "/", &[], b""),
             send("zod.localhost:8080", "GET", "/nothing/here", &[("Cookie", &ship_cookie)], b""),
+            send("zod.localhost:8080", "GET", "/_ship/check/in/check.js", &[("Cookie", &ship_cookie)], b""),
             send("zod.localhost:8080", "POST", "/agents/book/api/guestbook/Lookup", &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")], b"{}"),
             send("zod.localhost:8080", "POST", "/pages/book/end", &[("Cookie", &ship_cookie), ("Sec-Fetch-Site", "same-origin")], b""),
             send("127.0.0.1:8080", "GET", "/ships/zod/", &[("Cookie", &ship_cookie)], b""),
-            send("book-0-nec.localhost:8080", "GET", "/", &[], b""),
+            send("book-0-nec.localhost:8080", "GET", "/_ship/check/in/check.js", &[], b""),
             send("book-0-zod.localhost:x", "GET", "/", &[], b""),
+            early("POST /agents/book/api/guestbook/Lookup HTTP/1.1\r\nHost: zod.localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n"),
         ];
         for reply in &elsewhere {
             assert!(allowlists(reply).is_empty(), "{} at a ship's own address or no app's", reply.status);
             assert_ne!(policies(reply), [PAGE_POLICY]);
         }
+        drop(refusing);
         drop(shared);
+    }
+
+    /// The check page as the server writes it: the words are visible by themselves (the rule that
+    /// styles them hides nothing, and only an animation hides them for a while), "Checking this
+    /// browser." is hidden by itself and shown by the same while, in the words' place; the script
+    /// lengthens the while and can end it; both forms of the words, the form and the link are there.
+    #[test]
+    fn the_check_pages_words_show_by_themselves_and_are_only_hidden_for_a_while() {
+        /// The declarations of the first rule whose selector is exactly `selector`.
+        fn rule<'a>(style: &'a str, selector: &str) -> &'a str {
+            let at = style.find(&format!("}}{selector}{{")).map(|at| at + 1).or_else(|| style.starts_with(&format!("{selector}{{")).then_some(0)).unwrap_or_else(|| panic!("no rule {selector}"));
+            let open = at + selector.len() + 1;
+            &style[open..open + style[open..].find('}').unwrap()]
+        }
+        for unsealed in [Unsealed::Warn, Unsealed::Refuse] {
+            let html = check_page_html("book", "zod", "http://zod.localhost:8080", &"a".repeat(32), unsealed);
+            let style = html.split("<style>").nth(1).unwrap().split("</style>").next().unwrap();
+            assert!(style.ends_with(CHECK_STYLE), "{style}");
+            let words = rule(CHECK_STYLE, "#words");
+            assert!(!words.contains("visibility:hidden") && !words.contains("display:none") && !words.contains("forwards") && !words.contains("backwards") && !words.contains("both"), "{words}");
+            assert_eq!(words, "animation:ship-check-hiding 1s step-end");
+            assert!(CHECK_STYLE.contains("@keyframes ship-check-hiding{from,to{visibility:hidden}}"));
+            let checking = rule(CHECK_STYLE, "#checking");
+            assert!(checking.contains("visibility:hidden") && checking.contains("animation:ship-check-showing 1s step-end") && checking.contains("position:absolute;top:0"), "{checking}");
+            assert!(CHECK_STYLE.contains("@keyframes ship-check-showing{from,to{visibility:visible}}"));
+            // Being checked gives each a fresh animation of 26 seconds, of a name other than the first
+            // second's, so that it starts when the page is marked.
+            assert_eq!(rule(CHECK_STYLE, ".checking #checking"), "animation:ship-check-showing-while-checked 26s step-end");
+            assert_eq!(rule(CHECK_STYLE, ".checking #words"), "animation:ship-check-hiding-while-checked 26s step-end");
+            assert!(CHECK_STYLE.contains("@keyframes ship-check-hiding-while-checked{from,to{visibility:hidden}}"));
+            assert!(CHECK_STYLE.contains("@keyframes ship-check-showing-while-checked{from,to{visibility:visible}}"));
+            for (first, checked) in [(rule(CHECK_STYLE, "#words"), rule(CHECK_STYLE, ".checking #words")), (checking, rule(CHECK_STYLE, ".checking #checking"))] {
+                let name = |rule: &str| rule.split("animation:").nth(1).and_then(|rest| rest.split(' ').next()).unwrap_or_default().to_string();
+                assert_ne!(name(first), name(checked), "the page being checked keeps the first second's animation");
+            }
+            assert_eq!(rule(CHECK_STYLE, ".checked #checking,.checked #words"), "animation:none");
+            for part in [
+                "<h1>Opening book</h1><div class=\"check\"><p id=\"checking\">Checking this browser.</p><div id=\"words\">",
+                "<p id=\"unknown\">Your ship could not check whether this browser stops this page from sending what you see here to other places.</p>",
+                "<p id=\"unsealed\" hidden>This browser does not stop this page from sending what you see here to other places.</p>",
+                "<form id=\"open\" method=\"post\" action=\"/_ship/check/in/open\">",
+                "<p><a href=\"http://zod.localhost:8080/\">Back to ~zod</a></p></div></div></body></html>",
+            ] {
+                assert!(html.contains(part), "{part}");
+            }
+            assert_eq!(html.contains("<button type=\"submit\">Open anyway</button>"), unsealed == Unsealed::Warn);
+        }
+    }
+
+    /// The one policy a reply carries.
+    fn policy_of(reply: &Reply) -> &String {
+        &reply.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("Content-Security-Policy")).expect("a policy").1
+    }
+
+    /// Rule U builds every origin in a list from checked parts. Over every label the server takes
+    /// for an app (agent names of up to three characters from `a`, `9`, `0` and `-`, and a sample of
+    /// longer ones, on six ships' names), every ship's own, suffixes as given (capitals included,
+    /// which the server takes in lower case) and ports (none, 1, 80, 65535), with either scheme: each
+    /// origin is made only of `a-z`, `0-9`, `.`, `-`, `:` and `/`, so no name can put a pattern
+    /// character (`*`, a quote, a space, a parenthesis) into a list. A suffix holding any other
+    /// character gives no pages at all.
+    #[test]
+    fn an_origin_in_a_list_is_made_only_of_plain_characters() {
+        let plain = |origin: &str| origin.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-:/".contains(&b));
+        let mut agents: Vec<String> = vec!["a".into(), "b".into()];
+        let mut last = agents.clone();
+        for _ in 1..3 {
+            last = last.iter().flat_map(|name| ["a", "9", "0", "-"].map(|c| format!("{name}{c}"))).collect();
+            agents.extend(last.iter().cloned());
+        }
+        agents.extend(["book", "a-0-b", "a--b", "xn", "x".repeat(40).as_str()].map(String::from));
+        let ships = ["zod", "nec", "sampel-palnet", "sampel--palnet", "dozzod-dozzod--sampel-palnet", "a"];
+        let mut seen = 0;
+        for given in [".localhost", ".Example.NET", ".a-b.c0", ".x"] {
+            let cfg = ServerConfig { ship_host_suffix: Some(given.into()), ..ServerConfig::default() };
+            let suffix = page_suffix(&cfg).expect("a plain suffix gives pages");
+            for scheme in ["http", "https"] {
+                for port in [None, Some(1), Some(80), Some(65535)] {
+                    for ship in ships {
+                        assert!(plain(&origin_of(scheme, ship, &suffix, port)), "{ship}{suffix}");
+                        for agent in &agents {
+                            let Some(label) = page::app_label_under(agent, ship, &suffix) else { continue };
+                            // The label as the server reads it back from a host, and so as `App` holds it.
+                            let Some((read_agent, read_ship)) = page::parse_app_label(&label) else { continue };
+                            let app = App { agent: read_agent.into(), ship: read_ship.into(), port, suffix: suffix.clone(), scheme: if scheme == "https" { "https" } else { "http" } };
+                            assert!(plain(&app.origin()) && plain(&app.ship_origin()), "{label}{suffix}");
+                            let list = check_allowlist(&app.origin(), &app.ship_origin());
+                            assert_eq!(list, format!("(\"{}/_ship/check/in/*\" \"{}/\")", app.origin(), app.ship_origin()));
+                            assert_eq!(refused_allowlist(&app.ship_origin()), format!("(\"{}/\")", app.ship_origin()));
+                            seen += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen > 5_000, "{seen}");
+        for odd in [".local_host", ".a b", ".a\"b", ".a*b", ".(x)", ".a/b", ".é"] {
+            assert_eq!(page_suffix(&ServerConfig { ship_host_suffix: Some(odd.into()), ..ServerConfig::default() }), None, "{odd}");
+        }
     }
 
     /// Once the time is up nothing more is sent, even to a client with room to take it.

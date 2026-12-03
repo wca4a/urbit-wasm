@@ -1108,7 +1108,8 @@ fn a_page_session_ended_during_a_wait_is_looked_at_again_after_it() {
     let after = ship.sign("book", "one");
     let device = ship.rt.devices("~zod").unwrap()[0].id;
     let code = ship.rt.page_codes("~zod", device, &["book".to_string()]).unwrap().remove(0).unwrap();
-    let token = ship.rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    let pass = ship.rt.page_enter("~zod", "book", &code).unwrap().unwrap();
+    let token = ship.rt.page_open("~zod", "book", &pass).unwrap().unwrap();
     let addr = ship.server().addr();
     let poll = || {
         let mut stream = TcpStream::connect(addr).unwrap();
